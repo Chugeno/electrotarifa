@@ -8,9 +8,13 @@ app.use("/*", serveStatic({ root: "./web" }));
 
 const PORT = Number(process.env.PORT || 8000);
 
-console.log(`\n=======================================================`);
-console.log(`🚀 Servidor TypeScript (Hono + Better Auth + LibSQL) iniciado!`);
-console.log(`👉 Abre en tu navegador: http://localhost:${PORT}`);
-console.log(`=======================================================\n`);
+export { app };
 
-serve({ fetch: app.fetch, port: PORT });
+if (process.env.DISABLE_AUTO_LISTEN !== "1") {
+  console.log(`\n=======================================================`);
+  console.log(`🚀 Servidor TypeScript (Hono + Better Auth + LibSQL) iniciado!`);
+  console.log(`👉 Abre en tu navegador: http://localhost:${PORT}`);
+  console.log(`=======================================================\n`);
+
+  serve({ fetch: app.fetch, port: PORT });
+}

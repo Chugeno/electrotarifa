@@ -15,6 +15,7 @@ done
 
 python3 scraper.py --provider all
 python3 auto_link.py
+python3 matcher.py --sync-db --samples 0
 npx tsx scripts/sync-to-turso.ts
 npx tsx scripts/publish-catalog-r2.ts
 echo "=== $(date '+%F %T') Fin ==="

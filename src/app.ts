@@ -121,13 +121,32 @@ app.get("/api/search", async (c) => {
   });
 });
 
-// ----------------- Admin Product Linking API (Global, restricted to admin) -----------------
-const ADMIN_EMAIL = "eugenioazurmendi@gmail.com";
+// ----------------- Admin & Reviewer Matching API (Backed by match_reviewers) -----------------
 
-async function isAdmin(c: any): Promise<boolean> {
+async function requireReviewer(
+  c: any
+): Promise<{ ok: true; email: string; role: "owner" | "reviewer" } | { ok: false; res: Response }> {
   const session = await getUserSession(c);
   const email = String(session?.user?.email || "").trim().toLowerCase();
-  return email === ADMIN_EMAIL;
+  if (!email) {
+    return { ok: false, res: c.json({ error: "Autenticación requerida" }, 401) };
+  }
+  const reviewer = await db.getReviewer(email);
+  if (!reviewer) {
+    return { ok: false, res: c.json({ error: "Sin permisos para revisar vinculaciones" }, 403) };
+  }
+  return { ok: true, email: reviewer.email, role: reviewer.role };
+}
+
+async function requireOwner(
+  c: any
+): Promise<{ ok: true; email: string } | { ok: false; res: Response }> {
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes;
+  if (authRes.role !== "owner") {
+    return { ok: false, res: c.json({ error: "Solo el propietario puede gestionar accesos" }, 403) };
+  }
+  return { ok: true, email: authRes.email };
 }
 
 async function syncR2Links(bucket: any) {
@@ -166,9 +185,8 @@ async function syncR2Links(bucket: any) {
 }
 
 app.post("/api/admin/link", async (c) => {
-  if (!(await isAdmin(c))) {
-    return c.json({ error: "Solo el administrador puede vincular productos" }, 403);
-  }
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
   const body = await c.req.json().catch(() => ({}));
   const res = await db.linkProducts(String(body.uidA || ""), String(body.uidB || ""));
   if ((res as any).error) return c.json(res, 400);
@@ -177,14 +195,184 @@ app.post("/api/admin/link", async (c) => {
 });
 
 app.post("/api/admin/unlink", async (c) => {
-  if (!(await isAdmin(c))) {
-    return c.json({ error: "Solo el administrador puede desvincular productos" }, 403);
-  }
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
   const body = await c.req.json().catch(() => ({}));
-  const res = await db.unlinkProduct(String(body.uid || ""));
+  const res = await db.unlinkProduct(String(body.uid || ""), authRes.email);
   if ((res as any).error) return c.json(res, 400);
   await syncR2Links(c.env?.CATALOG_BUCKET);
   return c.json(res);
+});
+
+// ----------------- Matches Review & Candidates API -----------------
+
+app.get("/api/matches/me", async (c) => {
+  c.header("Cache-Control", "no-store");
+  const session = await getUserSession(c);
+  const email = session?.user?.email ? String(session.user.email) : null;
+  return c.json(await db.getMatchStatusForUser(email));
+});
+
+app.get("/api/matches/candidates/summary", async (c) => {
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
+  c.header("Cache-Control", "no-store");
+  return c.json(await db.getCandidatesSummary());
+});
+
+app.get("/api/matches/candidates", async (c) => {
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
+  c.header("Cache-Control", "no-store");
+  const res = await db.listMatchCandidates({
+    status: c.req.query("status") || "pending",
+    tier: c.req.query("tier") || "",
+    brand: c.req.query("brand") || "",
+    search: c.req.query("search") ?? c.req.query("q") ?? "",
+    limit: Number(c.req.query("limit") || 20),
+    offset: Number(c.req.query("offset") || 0),
+  });
+  return c.json(res);
+});
+
+app.post("/api/matches/candidates/approve-batch", async (c) => {
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
+  const body = await c.req.json().catch(() => ({}));
+  const ids = Array.isArray(body.ids) ? body.ids : [];
+  if (ids.length === 0) {
+    return c.json({ error: "Se requiere una lista no vacía de ids" }, 400);
+  }
+  const res = await db.approveCandidatesBatch(ids, authRes.email);
+  if (res.approvedCount > 0) {
+    await syncR2Links(c.env?.CATALOG_BUCKET);
+  }
+  return c.json(res);
+});
+
+app.post("/api/matches/candidates/:id/approve", async (c) => {
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
+  const id = Number(c.req.param("id"));
+  if (!Number.isFinite(id) || id <= 0) return c.json({ error: "ID inválido" }, 400);
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    const uids = Array.isArray(body.uids) ? body.uids.map(String) : undefined;
+    const res = await db.approveCandidate(id, authRes.email, uids);
+    await syncR2Links(c.env?.CATALOG_BUCKET);
+    return c.json(res);
+  } catch (e: any) {
+    return c.json({ error: String(e?.message || e) }, 400);
+  }
+});
+
+app.post("/api/matches/candidates/:id/reject", async (c) => {
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
+  const id = Number(c.req.param("id"));
+  if (!Number.isFinite(id) || id <= 0) return c.json({ error: "ID inválido" }, 400);
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    const res = await db.rejectCandidate(id, authRes.email, String(body.reason || ""));
+    await syncR2Links(c.env?.CATALOG_BUCKET);
+    return c.json(res);
+  } catch (e: any) {
+    return c.json({ error: String(e?.message || e) }, 400);
+  }
+});
+
+app.post("/api/matches/candidates/:id/reopen", async (c) => {
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
+  const id = Number(c.req.param("id"));
+  if (!Number.isFinite(id) || id <= 0) return c.json({ error: "ID inválido" }, 400);
+  try {
+    const res = await db.reopenCandidate(id, authRes.email);
+    await syncR2Links(c.env?.CATALOG_BUCKET);
+    return c.json(res);
+  } catch (e: any) {
+    return c.json({ error: String(e?.message || e) }, 400);
+  }
+});
+
+app.get("/api/matches/groups", async (c) => {
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
+  c.header("Cache-Control", "no-store");
+  return c.json(
+    await db.listConfirmedGroups({
+      search: c.req.query("search") ?? c.req.query("q") ?? "",
+      brand: c.req.query("brand") || "",
+      source: c.req.query("source") || "",
+      limit: Number(c.req.query("limit") || 20),
+      offset: Number(c.req.query("offset") || 0),
+    })
+  );
+});
+
+app.get("/api/matches/groups/:key", async (c) => {
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
+  c.header("Cache-Control", "no-store");
+  const key = decodeURIComponent(c.req.param("key") || "");
+  const grp = await db.getConfirmedGroupByKey(key);
+  if (!grp) return c.json({ error: "Grupo no encontrado" }, 404);
+  return c.json(grp);
+});
+
+app.delete("/api/matches/groups/:key/items/:uid", async (c) => {
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
+  try {
+    const key = decodeURIComponent(c.req.param("key") || "");
+    const uid = decodeURIComponent(c.req.param("uid") || "");
+    const res = await db.unlinkProductFromGroup(key, uid, authRes.email);
+    await syncR2Links(c.env?.CATALOG_BUCKET);
+    return c.json(res);
+  } catch (e: any) {
+    return c.json({ error: String(e?.message || e) }, 400);
+  }
+});
+
+app.delete("/api/matches/groups/:key", async (c) => {
+  const authRes = await requireReviewer(c);
+  if (!authRes.ok) return authRes.res;
+  try {
+    const key = decodeURIComponent(c.req.param("key") || "");
+    const res = await db.dissolveGroup(key, authRes.email);
+    await syncR2Links(c.env?.CATALOG_BUCKET);
+    return c.json(res);
+  } catch (e: any) {
+    return c.json({ error: String(e?.message || e) }, 400);
+  }
+});
+
+app.get("/api/matches/reviewers", async (c) => {
+  const authRes = await requireOwner(c);
+  if (!authRes.ok) return authRes.res;
+  c.header("Cache-Control", "no-store");
+  return c.json({ reviewers: await db.listReviewers() });
+});
+
+app.post("/api/matches/reviewers", async (c) => {
+  const authRes = await requireOwner(c);
+  if (!authRes.ok) return authRes.res;
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    const reviewer = await db.addReviewer(String(body.email || ""), authRes.email);
+    return c.json({ reviewer }, 201);
+  } catch (e: any) {
+    return c.json({ error: String(e?.message || e) }, 400);
+  }
+});
+
+app.delete("/api/matches/reviewers/:email", async (c) => {
+  const authRes = await requireOwner(c);
+  if (!authRes.ok) return authRes.res;
+  const email = decodeURIComponent(c.req.param("email") || "");
+  const res = await db.removeReviewer(email);
+  if (!res.ok) return c.json({ error: res.reason || "No se pudo revocar" }, 400);
+  return c.json({ success: true });
 });
 
 // API: Providers summary

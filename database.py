@@ -9,6 +9,7 @@ import re
 from typing import List, Dict, Any, Optional
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "paternal.db")
+OWNER_EMAIL = "eugenioazurmendi@gmail.com"
 
 def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
@@ -17,6 +18,73 @@ def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+def ensure_match_schema(conn: sqlite3.Connection) -> None:
+    """Crea de forma idempotente las tablas de vínculos, candidatos, rechazos y revisores."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS product_links (
+            uid TEXT PRIMARY KEY,
+            group_key TEXT NOT NULL,
+            source TEXT DEFAULT 'auto',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_product_links_group ON product_links(group_key)")
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS match_reviewers (
+            email TEXT PRIMARY KEY,
+            role TEXT NOT NULL DEFAULT 'reviewer',
+            added_by TEXT DEFAULT 'system',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.execute(
+        "INSERT OR IGNORE INTO match_reviewers (email, role, added_by) VALUES (?, 'owner', 'system')",
+        (OWNER_EMAIL,),
+    )
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS match_candidates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_key TEXT NOT NULL UNIQUE,
+            tier TEXT NOT NULL,
+            score REAL NOT NULL,
+            brand TEXT DEFAULT '',
+            family TEXT DEFAULT '',
+            presentation TEXT DEFAULT '',
+            canonical_name TEXT NOT NULL,
+            match_reason TEXT DEFAULT '',
+            via_unit_conversion INTEGER DEFAULT 0,
+            price_diff_pct REAL DEFAULT 0.0,
+            evidence_json TEXT DEFAULT '{}',
+            uids_json TEXT NOT NULL,
+            providers_count INTEGER NOT NULL DEFAULT 2,
+            status TEXT NOT NULL DEFAULT 'pending',
+            reviewed_by TEXT,
+            reviewed_at DATETIME,
+            approved_group_key TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_match_candidates_status_tier ON match_candidates(status, tier, score DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_match_candidates_brand ON match_candidates(brand)"
+    )
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS match_rejections (
+            uid_a TEXT NOT NULL,
+            uid_b TEXT NOT NULL,
+            rejected_by TEXT DEFAULT '',
+            reason TEXT DEFAULT '',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (uid_a, uid_b)
+        )
+    """)
 
 def init_db(db_path: str = DB_PATH) -> None:
     conn = get_connection(db_path)
@@ -145,6 +213,8 @@ def init_db(db_path: str = DB_PATH) -> None:
         cur = conn.execute("SELECT COUNT(*) as count FROM carts")
         if cur.fetchone()["count"] == 0:
             conn.execute("INSERT INTO carts (name) VALUES ('Presupuesto Principal')")
+
+        ensure_match_schema(conn)
 
 def rebuild_fts_index(db_path: str = DB_PATH) -> None:
     conn = get_connection(db_path)

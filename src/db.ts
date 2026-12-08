@@ -412,6 +412,7 @@ export async function enrichAndConsolidateProducts(products: Product[], collapse
 }
 
 export async function linkProducts(uidA: string, uidB: string) {
+  await ensureMatchSchema();
   if (!uidA || !uidB || uidA === uidB) return { error: "UIDs inválidos" };
   const existing = await client.execute({
     sql: "SELECT uid, group_key, source FROM product_links WHERE uid IN (?, ?) AND source != 'unlinked'",
@@ -443,17 +444,51 @@ export async function linkProducts(uidA: string, uidB: string) {
       args: [u, targetGroup],
     });
   }
+  const [pairA, pairB] = orderedPair(uidA, uidB);
+  stmts.push({
+    sql: "DELETE FROM match_rejections WHERE uid_a = ? AND uid_b = ?",
+    args: [pairA, pairB],
+  });
   await client.batch(stmts, "write");
   clearCatalogCache();
   return { success: true, group_key: targetGroup };
 }
 
-export async function unlinkProduct(uid: string) {
+export async function unlinkProduct(uid: string, reviewerEmail = "") {
+  await ensureMatchSchema();
   if (!uid) return { error: "UID requerido" };
-  await client.execute({
+
+  const curRes = await client.execute({
+    sql: "SELECT group_key, source FROM product_links WHERE uid = ? AND source != 'unlinked'",
+    args: [uid],
+  });
+  const oldGroupKey = curRes.rows.length > 0 ? String(curRes.rows[0].group_key) : null;
+
+  const stmts: Array<{ sql: string; args: any[] }> = [];
+  if (oldGroupKey) {
+    const sibRes = await client.execute({
+      sql: "SELECT uid FROM product_links WHERE group_key = ? AND uid != ? AND source != 'unlinked'",
+      args: [oldGroupKey, uid],
+    });
+    const actor = normalizeEmail(reviewerEmail || OWNER_EMAIL);
+    for (const r of sibRes.rows) {
+      const [a, b] = orderedPair(uid, String(r.uid));
+      stmts.push({
+        sql: "INSERT OR IGNORE INTO match_rejections (uid_a, uid_b, rejected_by, reason) VALUES (?, ?, ?, 'manual_unlink')",
+        args: [a, b, actor],
+      });
+    }
+  }
+
+  stmts.push({
     sql: "INSERT OR REPLACE INTO product_links (uid, group_key, source, updated_at) VALUES (?, ?, 'unlinked', CURRENT_TIMESTAMP)",
     args: [uid, `unlinked_${uid}`],
   });
+  await client.batch(stmts, "write");
+
+  if (oldGroupKey) {
+    await cleanupSingletonGroup(oldGroupKey, reviewerEmail);
+  }
   clearCatalogCache();
   return { success: true };
 }
@@ -971,4 +1006,992 @@ export async function clearCart(cartId: number) {
     args: [cartId],
   });
   return getCartDetails(cartId);
+}
+
+// ------------------- Matching, Review & Permissions Functions -------------------
+
+export const OWNER_EMAIL = "eugenioazurmendi@gmail.com";
+
+let matchSchemaPromise: Promise<void> | null = null;
+
+export async function ensureMatchSchema(): Promise<void> {
+  if (matchSchemaPromise) return matchSchemaPromise;
+  matchSchemaPromise = (async () => {
+    await client.batch(
+      [
+        `CREATE TABLE IF NOT EXISTS product_links (
+          uid TEXT PRIMARY KEY,
+          group_key TEXT NOT NULL,
+          source TEXT DEFAULT 'auto',
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE INDEX IF NOT EXISTS idx_product_links_group ON product_links(group_key)`,
+        `CREATE TABLE IF NOT EXISTS match_reviewers (
+          email TEXT PRIMARY KEY,
+          role TEXT NOT NULL DEFAULT 'reviewer',
+          added_by TEXT DEFAULT 'system',
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )`,
+        {
+          sql: `INSERT OR IGNORE INTO match_reviewers (email, role, added_by) VALUES (?, 'owner', 'system')`,
+          args: [OWNER_EMAIL],
+        },
+        `CREATE TABLE IF NOT EXISTS match_candidates (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          group_key TEXT NOT NULL UNIQUE,
+          tier TEXT NOT NULL,
+          score REAL NOT NULL,
+          brand TEXT DEFAULT '',
+          family TEXT DEFAULT '',
+          presentation TEXT DEFAULT '',
+          canonical_name TEXT NOT NULL,
+          match_reason TEXT DEFAULT '',
+          via_unit_conversion INTEGER DEFAULT 0,
+          price_diff_pct REAL DEFAULT 0.0,
+          evidence_json TEXT DEFAULT '{}',
+          uids_json TEXT NOT NULL,
+          providers_count INTEGER NOT NULL DEFAULT 2,
+          status TEXT NOT NULL DEFAULT 'pending',
+          reviewed_by TEXT,
+          reviewed_at DATETIME,
+          approved_group_key TEXT,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE INDEX IF NOT EXISTS idx_match_candidates_status_tier ON match_candidates(status, tier, score DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_match_candidates_brand ON match_candidates(brand)`,
+        `CREATE TABLE IF NOT EXISTS match_rejections (
+          uid_a TEXT NOT NULL,
+          uid_b TEXT NOT NULL,
+          rejected_by TEXT DEFAULT '',
+          reason TEXT DEFAULT '',
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (uid_a, uid_b)
+        )`,
+      ],
+      "write"
+    );
+  })().catch((err) => {
+    matchSchemaPromise = null;
+    throw err;
+  });
+  return matchSchemaPromise;
+}
+
+function normalizeEmail(email: string): string {
+  return String(email || "").trim().toLowerCase();
+}
+
+function orderedPair(a: string, b: string): [string, string] {
+  return a < b ? [a, b] : [b, a];
+}
+
+async function sha1Hex16(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = await globalThis.crypto.subtle.digest("SHA-1", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("")
+    .slice(0, 16);
+}
+
+async function fetchProductsMapByUids(uids: string[]): Promise<Map<string, Product>> {
+  const map = new Map<string, Product>();
+  const unique = Array.from(new Set(uids.filter(Boolean)));
+  for (let i = 0; i < unique.length; i += 400) {
+    const chunk = unique.slice(i, i + 400);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const res = await client.execute({
+      sql: `SELECT ${SEARCH_COLS} FROM products p WHERE p.uid IN (${placeholders})`,
+      args: chunk,
+    });
+    for (const row of res.rows) {
+      const p = formatProduct(row);
+      map.set(p.uid, p);
+    }
+  }
+  return map;
+}
+
+function computeMinMaxSpread(items: Product[]) {
+  const validPrices = items.map((i) => i.price).filter((p) => p > 0);
+  const min_price = validPrices.length ? Math.min(...validPrices) : 0;
+  const max_price = validPrices.length ? Math.max(...validPrices) : 0;
+  const spread_pct =
+    min_price > 0 && max_price > min_price
+      ? Math.round(((max_price - min_price) / max_price) * 1000) / 10
+      : 0;
+  return { min_price, max_price, spread_pct };
+}
+
+function sortGroupItems(a: Product, b: Product): number {
+  const aOk = a.is_in_stock > 0 && a.price > 0 ? 1 : 0;
+  const bOk = b.is_in_stock > 0 && b.price > 0 ? 1 : 0;
+  if (aOk !== bOk) return bOk - aOk;
+  const aHasP = a.price > 0 ? 1 : 0;
+  const bHasP = b.price > 0 ? 1 : 0;
+  if (aHasP !== bHasP) return bHasP - aHasP;
+  return a.price - b.price || a.provider.localeCompare(b.provider);
+}
+
+async function cleanupSingletonGroup(groupKey: string, reviewerEmail = ""): Promise<boolean> {
+  if (!groupKey) return false;
+  const res = await client.execute({
+    sql: "SELECT uid FROM product_links WHERE group_key = ? AND source != 'unlinked'",
+    args: [groupKey],
+  });
+  if (res.rows.length < 2) {
+    const stmts: Array<{ sql: string; args: any[] }> = [
+      {
+        sql: "DELETE FROM product_links WHERE group_key = ? AND source != 'unlinked'",
+        args: [groupKey],
+      },
+    ];
+    if (reviewerEmail) {
+      stmts.push({
+        sql: `UPDATE match_candidates
+              SET status = CASE WHEN status = 'approved' THEN 'rejected' ELSE status END,
+                  reviewed_by = COALESCE(reviewed_by, ?),
+                  reviewed_at = COALESCE(reviewed_at, CURRENT_TIMESTAMP),
+                  approved_group_key = NULL,
+                  updated_at = CURRENT_TIMESTAMP
+              WHERE approved_group_key = ?`,
+        args: [normalizeEmail(reviewerEmail), groupKey],
+      });
+    } else {
+      stmts.push({
+        sql: `UPDATE match_candidates
+              SET approved_group_key = NULL,
+                  updated_at = CURRENT_TIMESTAMP
+              WHERE approved_group_key = ?`,
+        args: [groupKey],
+      });
+    }
+    await client.batch(stmts, "write");
+    return true;
+  }
+  return false;
+}
+
+export async function getReviewer(email: string) {
+  await ensureMatchSchema();
+  const norm = normalizeEmail(email);
+  if (!norm) return null;
+  const res = await client.execute({
+    sql: "SELECT email, role, added_by, created_at FROM match_reviewers WHERE LOWER(email) = ?",
+    args: [norm],
+  });
+  if (res.rows.length === 0) return null;
+  const r: any = res.rows[0];
+  return {
+    email: String(r.email),
+    role: String(r.role) as "owner" | "reviewer",
+    added_by: String(r.added_by || ""),
+    created_at: String(r.created_at || ""),
+  };
+}
+
+export async function listReviewers() {
+  await ensureMatchSchema();
+  const res = await client.execute(
+    "SELECT email, role, added_by, created_at FROM match_reviewers ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, created_at ASC"
+  );
+  return res.rows.map((r: any) => ({
+    email: String(r.email),
+    role: String(r.role),
+    added_by: String(r.added_by || ""),
+    created_at: String(r.created_at || ""),
+  }));
+}
+
+export async function addReviewer(email: string, addedBy: string) {
+  await ensureMatchSchema();
+  const norm = normalizeEmail(email);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(norm)) {
+    throw new Error("Email inválido");
+  }
+  await client.execute({
+    sql: `
+      INSERT INTO match_reviewers (email, role, added_by)
+      VALUES (?, 'reviewer', ?)
+      ON CONFLICT(email) DO UPDATE SET
+        added_by = CASE WHEN match_reviewers.role = 'owner' THEN match_reviewers.added_by ELSE excluded.added_by END
+    `,
+    args: [norm, normalizeEmail(addedBy)],
+  });
+  return getReviewer(norm);
+}
+
+export async function removeReviewer(email: string): Promise<{ ok: boolean; reason?: string }> {
+  await ensureMatchSchema();
+  const norm = normalizeEmail(email);
+  const existing = await getReviewer(norm);
+  if (!existing) return { ok: false, reason: "Revisor no encontrado" };
+  if (existing.role === "owner" || norm === OWNER_EMAIL) {
+    return { ok: false, reason: "No se puede revocar al propietario principal" };
+  }
+  await client.execute({
+    sql: "DELETE FROM match_reviewers WHERE LOWER(email) = ?",
+    args: [norm],
+  });
+  return { ok: true };
+}
+
+export async function getMatchStatusForUser(email?: string | null) {
+  await ensureMatchSchema();
+  const norm = email ? normalizeEmail(email) : null;
+  const reviewer = norm ? await getReviewer(norm) : null;
+  if (!reviewer) {
+    return {
+      isReviewer: false,
+      isOwner: false,
+      role: null,
+      email: norm,
+      pendingCount: 0,
+      pendingTierA: 0,
+      pendingTierB: 0,
+      confirmedGroupsCount: 0,
+    };
+  }
+
+  const [candRes, groupsRes] = await Promise.all([
+    client.execute(`
+      SELECT
+        COUNT(*) as pending_count,
+        SUM(CASE WHEN tier = 'A' THEN 1 ELSE 0 END) as tier_a,
+        SUM(CASE WHEN tier = 'B' THEN 1 ELSE 0 END) as tier_b
+      FROM match_candidates
+      WHERE status = 'pending'
+    `),
+    client.execute(`
+      SELECT COUNT(*) as cnt FROM (
+        SELECT group_key FROM product_links WHERE source != 'unlinked' GROUP BY group_key HAVING COUNT(*) >= 2
+      )
+    `),
+  ]);
+
+  const cRow: any = candRes.rows[0] || {};
+  const gRow: any = groupsRes.rows[0] || {};
+  return {
+    isReviewer: true,
+    isOwner: reviewer.role === "owner",
+    role: reviewer.role,
+    email: reviewer.email,
+    pendingCount: Number(cRow.pending_count || 0),
+    pendingTierA: Number(cRow.tier_a || 0),
+    pendingTierB: Number(cRow.tier_b || 0),
+    confirmedGroupsCount: Number(gRow.cnt || 0),
+  };
+}
+
+export async function getCandidatesSummary() {
+  await ensureMatchSchema();
+  const [statusRes, groupsRes, brandsRes] = await Promise.all([
+    client.execute(`
+      SELECT status, tier, COUNT(*) as cnt
+      FROM match_candidates
+      GROUP BY status, tier
+    `),
+    client.execute(`
+      SELECT COUNT(*) as cnt FROM (
+        SELECT group_key FROM product_links WHERE source != 'unlinked' GROUP BY group_key HAVING COUNT(*) >= 2
+      )
+    `),
+    client.execute(`
+      SELECT brand, COUNT(*) as cnt
+      FROM match_candidates
+      WHERE status = 'pending' AND brand != ''
+      GROUP BY brand
+      ORDER BY cnt DESC
+      LIMIT 35
+    `),
+  ]);
+
+  let pending = 0;
+  let pendingTierA = 0;
+  let pendingTierB = 0;
+  let approved = 0;
+  let rejected = 0;
+  for (const r of statusRes.rows as any[]) {
+    const st = String(r.status);
+    const tr = String(r.tier);
+    const cnt = Number(r.cnt || 0);
+    if (st === "pending") {
+      pending += cnt;
+      if (tr === "A") pendingTierA += cnt;
+      if (tr === "B") pendingTierB += cnt;
+    } else if (st === "approved") {
+      approved += cnt;
+    } else if (st === "rejected") {
+      rejected += cnt;
+    }
+  }
+
+  return {
+    pending,
+    pendingTierA,
+    pendingTierB,
+    approved,
+    rejected,
+    confirmedGroups: Number((groupsRes.rows[0] as any)?.cnt || 0),
+    topBrands: brandsRes.rows.map((r: any) => ({
+      brand: String(r.brand),
+      count: Number(r.cnt || 0),
+    })),
+  };
+}
+
+export interface ListCandidatesFilters {
+  status?: string;
+  tier?: string;
+  brand?: string;
+  search?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function listMatchCandidates(filters: ListCandidatesFilters = {}) {
+  await ensureMatchSchema();
+  const status = (filters.status || "pending").trim();
+  const tier = (filters.tier || "").trim().toUpperCase();
+  const brand = (filters.brand || "").trim().toUpperCase();
+  const search = (filters.search || "").trim();
+  const limit = Math.min(Math.max(Number(filters.limit || 20), 1), 100);
+  const offset = Math.max(Number(filters.offset || 0), 0);
+
+  let where = "WHERE 1=1";
+  const args: any[] = [];
+  if (status && status !== "all") {
+    where += " AND mc.status = ?";
+    args.push(status);
+  }
+  if (tier === "A" || tier === "B") {
+    where += " AND mc.tier = ?";
+    args.push(tier);
+  }
+  if (brand) {
+    where += " AND UPPER(mc.brand) = ?";
+    args.push(brand);
+  }
+  if (search) {
+    where += ` AND (
+      mc.canonical_name LIKE ? OR mc.brand LIKE ? OR mc.match_reason LIKE ? OR mc.family LIKE ?
+      OR EXISTS (
+        SELECT 1 FROM products pq
+        WHERE mc.uids_json LIKE '%' || pq.uid || '%'
+          AND (pq.name LIKE ? OR pq.sku LIKE ?)
+      )
+    )`;
+    const like = `%${search}%`;
+    args.push(like, like, like, like, like, like);
+  }
+
+  const orderBy =
+    status === "approved" || status === "rejected"
+      ? "mc.reviewed_at DESC, mc.id DESC"
+      : "CASE WHEN mc.tier = 'A' THEN 0 ELSE 1 END, mc.providers_count DESC, mc.score DESC, mc.price_diff_pct DESC, mc.id ASC";
+
+  const [countRes, rowsRes] = await Promise.all([
+    client.execute({ sql: `SELECT COUNT(*) as cnt FROM match_candidates mc ${where}`, args }),
+    client.execute({
+      sql: `SELECT mc.* FROM match_candidates mc ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+      args: [...args, limit, offset],
+    }),
+  ]);
+
+  const total = Number((countRes.rows[0] as any)?.cnt || 0);
+  const allUids: string[] = [];
+  const parsed = rowsRes.rows.map((r: any) => {
+    const uids: string[] = JSON.parse(String(r.uids_json || "[]"));
+    allUids.push(...uids);
+    return { r, uids };
+  });
+
+  const prodMap = await fetchProductsMapByUids(allUids);
+
+  const candidates = parsed.map(({ r, uids }) => {
+    const items = uids
+      .map((u) => prodMap.get(u))
+      .filter((p): p is Product => Boolean(p))
+      .sort(sortGroupItems);
+    const { min_price, max_price, spread_pct } = computeMinMaxSpread(items);
+    let evidence: any = {};
+    try {
+      evidence = JSON.parse(String(r.evidence_json || "{}"));
+    } catch {
+      evidence = {};
+    }
+    return {
+      id: Number(r.id),
+      group_key: String(r.group_key),
+      tier: String(r.tier),
+      score: Number(r.score || 0),
+      brand: String(r.brand || ""),
+      family: String(r.family || evidence?.family || ""),
+      presentation: String(r.presentation || "unitx1"),
+      canonical_name: String(r.canonical_name || items[0]?.name || ""),
+      match_reason: String(r.match_reason || ""),
+      via_unit_conversion: Boolean(Number(r.via_unit_conversion || (evidence?.via_unit_conversion ? 1 : 0))),
+      providers_count: Number(r.providers_count || items.length),
+      price_diff_pct: Number(r.price_diff_pct || spread_pct),
+      min_price,
+      max_price,
+      spread_pct,
+      status: String(r.status),
+      reviewed_by: r.reviewed_by ? String(r.reviewed_by) : null,
+      reviewed_at: r.reviewed_at ? String(r.reviewed_at) : null,
+      approved_group_key: r.approved_group_key ? String(r.approved_group_key) : null,
+      items,
+    };
+  });
+
+  return { total, candidates };
+}
+
+export async function approveCandidate(
+  candidateId: number,
+  reviewerEmail: string,
+  selectedUids?: string[]
+) {
+  await ensureMatchSchema();
+  const candRes = await client.execute({
+    sql: "SELECT * FROM match_candidates WHERE id = ?",
+    args: [candidateId],
+  });
+  if (candRes.rows.length === 0) {
+    throw new Error("Candidato no encontrado");
+  }
+  const cand: any = candRes.rows[0];
+  const originalUids: string[] = JSON.parse(String(cand.uids_json || "[]"));
+  const selected =
+    Array.isArray(selectedUids) && selectedUids.length > 0
+      ? originalUids.filter((u) => selectedUids.includes(u))
+      : originalUids;
+
+  if (selected.length < 2) {
+    throw new Error("Debes seleccionar al menos 2 productos del candidato para aprobar");
+  }
+
+  const prodMap = await fetchProductsMapByUids(originalUids);
+  const selectedProds = selected.map((u) => prodMap.get(u)).filter((p): p is Product => Boolean(p));
+  if (selectedProds.length < 2) {
+    throw new Error("No se encontraron al menos 2 productos válidos en el catálogo");
+  }
+  const selectedProvs = new Set(selectedProds.map((p) => p.provider));
+  if (selectedProvs.size < 2) {
+    throw new Error("Los productos seleccionados deben pertenecer a al menos 2 proveedores distintos");
+  }
+
+  const phSel = selected.map(() => "?").join(", ");
+  const existingLinks = await client.execute({
+    sql: `SELECT uid, group_key FROM product_links WHERE uid IN (${phSel}) AND source != 'unlinked'`,
+    args: selected,
+  });
+
+  const existingGroups: string[] = [];
+  for (const r of existingLinks.rows) {
+    const gk = String(r.group_key);
+    if (!existingGroups.includes(gk)) existingGroups.push(gk);
+  }
+  const targetGroupKey = existingGroups.length > 0 ? existingGroups[0] : `match_${candidateId}`;
+  const actor = normalizeEmail(reviewerEmail);
+
+  const stmts: Array<{ sql: string; args: any[] }> = [];
+  if (existingGroups.length > 1) {
+    for (const oldGk of existingGroups.slice(1)) {
+      stmts.push({
+        sql: "UPDATE product_links SET group_key = ?, source = 'manual', updated_at = CURRENT_TIMESTAMP WHERE group_key = ? AND source != 'unlinked'",
+        args: [targetGroupKey, oldGk],
+      });
+    }
+  }
+  for (const u of selected) {
+    stmts.push({
+      sql: "INSERT OR REPLACE INTO product_links (uid, group_key, source, updated_at) VALUES (?, ?, 'manual', CURRENT_TIMESTAMP)",
+      args: [u, targetGroupKey],
+    });
+  }
+  for (let i = 0; i < selected.length; i++) {
+    for (let j = i + 1; j < selected.length; j++) {
+      const [a, b] = orderedPair(selected[i], selected[j]);
+      stmts.push({
+        sql: "DELETE FROM match_rejections WHERE uid_a = ? AND uid_b = ?",
+        args: [a, b],
+      });
+    }
+  }
+
+  const selectedSet = new Set(selected);
+  const excludedUids = originalUids.filter((u) => !selectedSet.has(u));
+  for (const exUid of excludedUids) {
+    for (const okUid of selected) {
+      const [a, b] = orderedPair(exUid, okUid);
+      stmts.push({
+        sql: "INSERT OR IGNORE INTO match_rejections (uid_a, uid_b, rejected_by, reason) VALUES (?, ?, ?, 'excluded_during_review')",
+        args: [a, b, actor],
+      });
+    }
+  }
+
+  stmts.push({
+    sql: `UPDATE match_candidates
+          SET status = 'approved',
+              reviewed_by = ?,
+              reviewed_at = CURRENT_TIMESTAMP,
+              approved_group_key = ?,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?`,
+    args: [actor, targetGroupKey, candidateId],
+  });
+
+  await client.batch(stmts, "write");
+
+  // Auto-split: si quedaron >= 2 excluidos de >= 2 proveedores distintos, crear candidato separado
+  let splitCandidateId: number | null = null;
+  if (excludedUids.length >= 2) {
+    const excludedProds = excludedUids
+      .map((u) => prodMap.get(u))
+      .filter((p): p is Product => Boolean(p));
+    const excludedProvs = new Set(excludedProds.map((p) => p.provider));
+    if (excludedProvs.size >= 2) {
+      const sortedEx = [...excludedUids].sort();
+      const splitKey = await sha1Hex16(sortedEx.join("|"));
+      const existingSplitRes = await client.execute({
+        sql: "SELECT id, status FROM match_candidates WHERE group_key = ?",
+        args: [splitKey],
+      });
+      const { spread_pct } = computeMinMaxSpread(excludedProds);
+      const splitCanonicalName =
+        [...excludedProds].sort((a, b) => b.name.length - a.name.length || a.uid.localeCompare(b.uid))[0]?.name ||
+        String(cand.canonical_name || "");
+      const baseReason = String(cand.match_reason || "");
+      const splitReason = baseReason.includes("(separado)")
+        ? baseReason
+        : `${baseReason} (separado)`.trim();
+
+      if (existingSplitRes.rows.length === 0) {
+        const insSplit = await client.execute({
+          sql: `
+            INSERT INTO match_candidates (
+              group_key, tier, score, brand, family, presentation,
+              canonical_name, match_reason, via_unit_conversion, price_diff_pct,
+              evidence_json, uids_json, providers_count, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+          `,
+          args: [
+            splitKey,
+            String(cand.tier || "B"),
+            Number(cand.score || 0.85),
+            String(cand.brand || ""),
+            String(cand.family || ""),
+            String(cand.presentation || "unitx1"),
+            splitCanonicalName,
+            splitReason,
+            Number(cand.via_unit_conversion || 0),
+            spread_pct,
+            String(cand.evidence_json || "{}"),
+            JSON.stringify(sortedEx),
+            excludedProvs.size,
+          ],
+        });
+        splitCandidateId = Number(insSplit.lastInsertRowid);
+      } else {
+        const row: any = existingSplitRes.rows[0];
+        splitCandidateId = Number(row.id);
+        if (String(row.status) !== "pending") {
+          await client.execute({
+            sql: `UPDATE match_candidates
+                  SET status = 'pending', reviewed_by = NULL, reviewed_at = NULL, approved_group_key = NULL, updated_at = CURRENT_TIMESTAMP
+                  WHERE id = ?`,
+            args: [splitCandidateId],
+          });
+        }
+      }
+    }
+  }
+
+  clearCatalogCache();
+  return {
+    candidateId,
+    groupKey: targetGroupKey,
+    group: await getConfirmedGroupByKey(targetGroupKey),
+    splitCandidateId,
+  };
+}
+
+export async function approveCandidatesBatch(candidateIds: number[], reviewerEmail: string) {
+  await ensureMatchSchema();
+  const ids = Array.from(
+    new Set(candidateIds.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0))
+  ).slice(0, 100);
+
+  let approvedCount = 0;
+  const failedIds: Array<{ id: number; error: string }> = [];
+  const results: Array<{ candidateId: number; groupKey: string }> = [];
+
+  for (const id of ids) {
+    try {
+      const res = await approveCandidate(id, reviewerEmail);
+      approvedCount++;
+      results.push({ candidateId: id, groupKey: res.groupKey });
+    } catch (e: any) {
+      failedIds.push({ id, error: String(e?.message || e) });
+    }
+  }
+
+  return { approvedCount, failedIds, results };
+}
+
+export async function rejectCandidate(candidateId: number, reviewerEmail: string, reason = "") {
+  await ensureMatchSchema();
+  const candRes = await client.execute({
+    sql: "SELECT * FROM match_candidates WHERE id = ?",
+    args: [candidateId],
+  });
+  if (candRes.rows.length === 0) {
+    throw new Error("Candidato no encontrado");
+  }
+  const cand: any = candRes.rows[0];
+  const uids: string[] = JSON.parse(String(cand.uids_json || "[]"));
+  const actor = normalizeEmail(reviewerEmail);
+  const approvedGk = cand.approved_group_key ? String(cand.approved_group_key) : null;
+
+  const stmts: Array<{ sql: string; args: any[] }> = [];
+  if (approvedGk && uids.length > 0) {
+    const ph = uids.map(() => "?").join(", ");
+    stmts.push({
+      sql: `DELETE FROM product_links WHERE group_key = ? AND uid IN (${ph})`,
+      args: [approvedGk, ...uids],
+    });
+  }
+
+  for (let i = 0; i < uids.length; i++) {
+    for (let j = i + 1; j < uids.length; j++) {
+      const [a, b] = orderedPair(uids[i], uids[j]);
+      stmts.push({
+        sql: "INSERT OR IGNORE INTO match_rejections (uid_a, uid_b, rejected_by, reason) VALUES (?, ?, ?, ?)",
+        args: [a, b, actor, String(reason || "rejected_in_review")],
+      });
+    }
+  }
+
+  stmts.push({
+    sql: `UPDATE match_candidates
+          SET status = 'rejected',
+              approved_group_key = NULL,
+              reviewed_by = ?,
+              reviewed_at = CURRENT_TIMESTAMP,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?`,
+    args: [actor, candidateId],
+  });
+
+  await client.batch(stmts, "write");
+  if (approvedGk) {
+    await cleanupSingletonGroup(approvedGk, actor);
+  }
+  clearCatalogCache();
+  return { candidateId, status: "rejected" };
+}
+
+export async function reopenCandidate(candidateId: number, reviewerEmail: string) {
+  await ensureMatchSchema();
+  const candRes = await client.execute({
+    sql: "SELECT * FROM match_candidates WHERE id = ?",
+    args: [candidateId],
+  });
+  if (candRes.rows.length === 0) {
+    throw new Error("Candidato no encontrado");
+  }
+  const cand: any = candRes.rows[0];
+  const uids: string[] = JSON.parse(String(cand.uids_json || "[]"));
+  const approvedGk = cand.approved_group_key ? String(cand.approved_group_key) : null;
+
+  const stmts: Array<{ sql: string; args: any[] }> = [];
+  if (approvedGk && uids.length > 0) {
+    const ph = uids.map(() => "?").join(", ");
+    stmts.push({
+      sql: `DELETE FROM product_links WHERE group_key = ? AND uid IN (${ph})`,
+      args: [approvedGk, ...uids],
+    });
+  }
+
+  for (let i = 0; i < uids.length; i++) {
+    for (let j = i + 1; j < uids.length; j++) {
+      const [a, b] = orderedPair(uids[i], uids[j]);
+      stmts.push({
+        sql: "DELETE FROM match_rejections WHERE uid_a = ? AND uid_b = ?",
+        args: [a, b],
+      });
+    }
+  }
+
+  stmts.push({
+    sql: `UPDATE match_candidates
+          SET status = 'pending',
+              approved_group_key = NULL,
+              reviewed_by = NULL,
+              reviewed_at = NULL,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?`,
+    args: [candidateId],
+  });
+
+  await client.batch(stmts, "write");
+  if (approvedGk) {
+    await cleanupSingletonGroup(approvedGk);
+  }
+  clearCatalogCache();
+  return { candidateId, status: "pending", reopenedBy: normalizeEmail(reviewerEmail) };
+}
+
+export async function getConfirmedGroupByKey(groupKey: string) {
+  await ensureMatchSchema();
+  if (!groupKey) return null;
+  const res = await client.execute({
+    sql: `
+      SELECT ${SEARCH_COLS}, pl.source as link_source, pl.updated_at as link_updated_at
+      FROM product_links pl
+      JOIN products p ON p.uid = pl.uid
+      WHERE pl.group_key = ? AND pl.source != 'unlinked'
+    `,
+    args: [groupKey],
+  });
+  if (res.rows.length < 2) return null;
+
+  const items = res.rows
+    .map((r: any) => {
+      const fp = formatProduct(r) as Product & { link_source?: string; link_updated_at?: string };
+      fp.link_source = String(r.link_source || "auto");
+      fp.link_updated_at = String(r.link_updated_at || "");
+      return fp;
+    })
+    .sort(sortGroupItems);
+
+  const { min_price, max_price, spread_pct } = computeMinMaxSpread(items);
+  const sources = new Set(items.map((i: any) => i.link_source || "auto"));
+  const source = sources.has("manual") ? (sources.size > 1 ? "mixed" : "manual") : "auto";
+  const brand = items.find((i) => i.brand)?.brand || "";
+  const label = [...items].sort((a, b) => b.name.length - a.name.length)[0]?.name || groupKey;
+  const updated_at = items.reduce(
+    (latest: string, it: any) => (it.link_updated_at > latest ? it.link_updated_at : latest),
+    ""
+  );
+
+  return {
+    group_key: groupKey,
+    label,
+    brand,
+    source,
+    updated_at,
+    min_price,
+    max_price,
+    spread_pct,
+    items,
+  };
+}
+
+export async function listConfirmedGroups(
+  filters: { search?: string; brand?: string; source?: string; limit?: number; offset?: number } = {}
+) {
+  await ensureMatchSchema();
+  const search = (filters.search || "").trim();
+  const brand = (filters.brand || "").trim().toUpperCase();
+  const source = (filters.source || "").trim().toLowerCase();
+  const limit = Math.min(Math.max(Number(filters.limit || 20), 1), 100);
+  const offset = Math.max(Number(filters.offset || 0), 0);
+
+  let where = "WHERE pl.source != 'unlinked'";
+  const args: any[] = [];
+  if (brand) {
+    where += ` AND pl.group_key IN (
+      SELECT DISTINCT plb.group_key FROM product_links plb
+      JOIN products pb ON pb.uid = plb.uid
+      WHERE plb.source != 'unlinked' AND UPPER(pb.brand) = ?
+    )`;
+    args.push(brand);
+  }
+  if (search) {
+    where += ` AND pl.group_key IN (
+      SELECT DISTINCT pls.group_key FROM product_links pls
+      JOIN products ps ON ps.uid = pls.uid
+      WHERE pls.source != 'unlinked'
+        AND (ps.name LIKE ? OR ps.sku LIKE ? OR ps.brand LIKE ? OR pls.group_key LIKE ?)
+    )`;
+    const like = `%${search}%`;
+    args.push(like, like, like, like);
+  }
+
+  let having = "HAVING COUNT(*) >= 2";
+  if (source === "manual") {
+    having += " AND MAX(CASE WHEN pl.source = 'manual' THEN 1 ELSE 0 END) = 1";
+  } else if (source === "auto") {
+    having += " AND MAX(CASE WHEN pl.source = 'manual' THEN 1 ELSE 0 END) = 0";
+  }
+
+  const groupedSql = `
+    SELECT pl.group_key, MAX(pl.updated_at) as max_upd
+    FROM product_links pl
+    JOIN products p ON p.uid = pl.uid
+    ${where}
+    GROUP BY pl.group_key
+    ${having}
+  `;
+
+  const [countRes, keysRes] = await Promise.all([
+    client.execute({ sql: `SELECT COUNT(*) as cnt FROM (${groupedSql})`, args }),
+    client.execute({
+      sql: `${groupedSql} ORDER BY max_upd DESC, pl.group_key ASC LIMIT ? OFFSET ?`,
+      args: [...args, limit, offset],
+    }),
+  ]);
+
+  const total = Number((countRes.rows[0] as any)?.cnt || 0);
+  const groupKeys = keysRes.rows.map((r: any) => String(r.group_key));
+  const groups: any[] = [];
+
+  if (groupKeys.length > 0) {
+    const ph = groupKeys.map(() => "?").join(", ");
+    const rowsRes = await client.execute({
+      sql: `
+        SELECT ${SEARCH_COLS}, pl.group_key, pl.source as link_source, pl.updated_at as link_updated_at
+        FROM product_links pl
+        JOIN products p ON p.uid = pl.uid
+        WHERE pl.group_key IN (${ph}) AND pl.source != 'unlinked'
+      `,
+      args: groupKeys,
+    });
+    const byKey = new Map<string, Array<Product & { link_source?: string; link_updated_at?: string }>>();
+    for (const r of rowsRes.rows as any[]) {
+      const gk = String(r.group_key);
+      const fp = formatProduct(r) as Product & { link_source?: string; link_updated_at?: string };
+      fp.link_source = String(r.link_source || "auto");
+      fp.link_updated_at = String(r.link_updated_at || "");
+      const arr = byKey.get(gk) || [];
+      arr.push(fp);
+      byKey.set(gk, arr);
+    }
+
+    for (const gk of groupKeys) {
+      const items = (byKey.get(gk) || []).sort(sortGroupItems);
+      if (items.length < 2) continue;
+      const { min_price, max_price, spread_pct } = computeMinMaxSpread(items);
+      const sources = new Set(items.map((i) => i.link_source || "auto"));
+      const grpSource = sources.has("manual") ? (sources.size > 1 ? "mixed" : "manual") : "auto";
+      const grpBrand = items.find((i) => i.brand)?.brand || "";
+      const label = [...items].sort((a, b) => b.name.length - a.name.length)[0]?.name || gk;
+      const updated_at = items.reduce(
+        (latest, it) => ((it.link_updated_at || "") > latest ? (it.link_updated_at || "") : latest),
+        ""
+      );
+      groups.push({
+        group_key: gk,
+        label,
+        brand: grpBrand,
+        source: grpSource,
+        updated_at,
+        min_price,
+        max_price,
+        spread_pct,
+        items,
+      });
+    }
+  }
+
+  return { total, groups };
+}
+
+export async function unlinkProductFromGroup(
+  groupKey: string,
+  uid: string,
+  reviewerEmail: string
+) {
+  await ensureMatchSchema();
+  const rowsRes = await client.execute({
+    sql: "SELECT uid, source FROM product_links WHERE group_key = ? AND source != 'unlinked'",
+    args: [groupKey],
+  });
+  const members = rowsRes.rows.map((r: any) => ({ uid: String(r.uid), source: String(r.source || "auto") }));
+  if (!members.some((m) => m.uid === uid)) {
+    throw new Error("El producto no pertenece a ese grupo");
+  }
+
+  const actor = normalizeEmail(reviewerEmail);
+  const stmts: Array<{ sql: string; args: any[] }> = [];
+  for (const m of members) {
+    if (m.uid === uid) continue;
+    const [a, b] = orderedPair(uid, m.uid);
+    stmts.push({
+      sql: "INSERT OR IGNORE INTO match_rejections (uid_a, uid_b, rejected_by, reason) VALUES (?, ?, ?, 'unlinked_from_group')",
+      args: [a, b, actor],
+    });
+  }
+  stmts.push({
+    sql: "INSERT OR REPLACE INTO product_links (uid, group_key, source, updated_at) VALUES (?, ?, 'unlinked', CURRENT_TIMESTAMP)",
+    args: [uid, `unlinked_${uid}`],
+  });
+  await client.batch(stmts, "write");
+
+  const dissolved = await cleanupSingletonGroup(groupKey, actor);
+  clearCatalogCache();
+  return {
+    dissolved,
+    group: dissolved ? null : await getConfirmedGroupByKey(groupKey),
+  };
+}
+
+export async function dissolveGroup(groupKey: string, reviewerEmail: string) {
+  await ensureMatchSchema();
+  const rowsRes = await client.execute({
+    sql: "SELECT uid, source FROM product_links WHERE group_key = ? AND source != 'unlinked'",
+    args: [groupKey],
+  });
+  if (rowsRes.rows.length === 0) {
+    throw new Error("Grupo no encontrado");
+  }
+  const members = rowsRes.rows.map((r: any) => ({
+    uid: String(r.uid),
+    source: String(r.source || "auto"),
+  }));
+  const actor = normalizeEmail(reviewerEmail);
+
+  const stmts: Array<{ sql: string; args: any[] }> = [];
+  for (let i = 0; i < members.length; i++) {
+    for (let j = i + 1; j < members.length; j++) {
+      const [a, b] = orderedPair(members[i].uid, members[j].uid);
+      stmts.push({
+        sql: "INSERT OR IGNORE INTO match_rejections (uid_a, uid_b, rejected_by, reason) VALUES (?, ?, ?, 'group_dissolved')",
+        args: [a, b, actor],
+      });
+    }
+  }
+
+  for (const m of members) {
+    if (m.source === "auto") {
+      stmts.push({
+        sql: "INSERT OR REPLACE INTO product_links (uid, group_key, source, updated_at) VALUES (?, ?, 'unlinked', CURRENT_TIMESTAMP)",
+        args: [m.uid, `unlinked_${m.uid}`],
+      });
+    } else {
+      stmts.push({
+        sql: "DELETE FROM product_links WHERE uid = ? AND group_key = ?",
+        args: [m.uid, groupKey],
+      });
+    }
+  }
+
+  stmts.push({
+    sql: `UPDATE match_candidates
+          SET status = 'rejected',
+              approved_group_key = NULL,
+              reviewed_by = ?,
+              reviewed_at = CURRENT_TIMESTAMP,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE approved_group_key = ?`,
+    args: [actor, groupKey],
+  });
+
+  await client.batch(stmts, "write");
+  clearCatalogCache();
+  return { dissolved: true, groupKey };
 }

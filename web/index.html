@@ -27,16 +27,40 @@
     }
   </script>
   <style>
-    [v-cloak] { display: none; }
+    [x-cloak] { display: none !important; }
     .custom-scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
     .custom-scrollbar::-webkit-scrollbar-track { background: #f1f5f9; }
     .custom-scrollbar::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
     .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+
+    dialog:modal {
+      overscroll-behavior: contain;
+      margin: auto;
+    }
+    dialog::backdrop {
+      overflow: hidden;
+      overscroll-behavior: contain;
+      background: rgb(15 23 42 / 0.6);
+      backdrop-filter: blur(4px);
+    }
+    dialog[open].modal-flex {
+      display: flex;
+    }
+    [role="tab"] {
+      position: relative;
+      flex: none;
+    }
+    [role="tab"][aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      border-block-end: 3px solid currentColor;
+    }
   </style>
   <!-- Alpine.js -->
   <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.13.5/dist/cdn.min.js"></script>
 </head>
-<body class="bg-slate-50 text-slate-800 min-h-screen flex flex-col font-sans" x-data="paternalApp()" x-init="init()" v-cloak>
+<body class="bg-slate-50 text-slate-800 min-h-screen flex flex-col font-sans" x-data="paternalApp()" x-init="init()" x-cloak>
 
   <!-- HEADER -->
   <header class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
@@ -79,6 +103,24 @@
           <span>＋</span> Nuevo
         </button>
 
+        <!-- Revisión de Matcheos (Solo revisores habilitados) -->
+        <button
+          x-show="matchStatus.isReviewer"
+          x-cloak
+          type="button"
+          @click="openMatchReviewDialog()"
+          class="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg shadow-sm transition"
+          title="Revisar candidatos de productos iguales entre proveedores"
+        >
+          <span>⚖️</span>
+          <span class="hidden md:inline">Revisar</span>
+          <span
+            x-show="matchStatus.pendingCount > 0"
+            class="px-1.5 py-0.5 text-[10px] font-extrabold rounded-full bg-indigo-600 text-white leading-none"
+            x-text="matchStatus.pendingCount"
+          ></span>
+        </button>
+
         <!-- User Auth Button / Menu -->
         <template x-if="currentUser">
           <div class="relative" x-data="{ userMenuOpen: false }">
@@ -104,6 +146,15 @@
                 <p class="text-[11px] text-slate-500 truncate" x-text="currentUser.email"></p>
                 <span class="inline-block mt-1 text-[9px] bg-emerald-50 text-emerald-700 font-semibold px-1.5 py-0.5 rounded">🔒 Cifrado Zero-Knowledge</span>
               </div>
+              <button
+                x-show="matchStatus.isReviewer"
+                type="button"
+                @click="openMatchReviewDialog(); userMenuOpen = false;"
+                class="w-full text-left px-3.5 py-2 text-xs text-indigo-700 hover:bg-indigo-50 font-semibold transition flex items-center justify-between border-b border-slate-100"
+              >
+                <span>⚖️ Revisar matcheos</span>
+                <span x-show="matchStatus.pendingCount > 0" class="text-[10px] font-bold bg-indigo-100 text-indigo-800 px-1.5 py-0.5 rounded-full" x-text="matchStatus.pendingCount"></span>
+              </button>
               <button 
                 @click="logout(); userMenuOpen = false;" 
                 class="w-full text-left px-3.5 py-2 text-xs text-rose-600 hover:bg-rose-50 font-medium transition flex items-center gap-2"
@@ -554,6 +605,7 @@
             <input 
               type="email" 
               x-model="authForm.email" 
+              autocomplete="email"
               placeholder="ejemplo@correo.com"
               required
               class="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-xl focus:ring-2 focus:ring-brand-500 focus:border-brand-500 outline-none"
@@ -572,6 +624,7 @@
             <input 
               type="password" 
               x-model="authForm.password" 
+              :autocomplete="authTab === 'login' ? 'current-password' : 'new-password'"
               placeholder="••••••••"
               required
               minlength="8"
@@ -597,16 +650,14 @@
     </div>
   </div>
 
-  <!-- MODAL: PRODUCT DETAIL & VARIANTS -->
-  <div 
-    x-show="modalOpen" 
-    class="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
-    x-transition.opacity
+  <!-- DIALOG NATIVO: PRODUCT DETAIL & VARIANTS (Top-layer, apilable sobre revisión) -->
+  <dialog 
+    id="product-detail-dialog"
+    closedby="any"
+    aria-labelledby="product-dialog-title"
+    @close="onProductDialogClose()"
+    class="modal-flex bg-white rounded-2xl shadow-2xl max-w-3xl w-[95vw] max-h-[90vh] flex-col overflow-hidden border border-slate-200 p-0 text-slate-800"
   >
-    <div 
-      @click.away="modalOpen = false" 
-      class="bg-white rounded-2xl shadow-2xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200"
-    >
       <!-- Modal Header -->
       <div class="px-4 sm:px-6 py-3 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50 shrink-0">
         <div class="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
@@ -617,7 +668,7 @@
           ></span>
           <span class="text-xs font-mono bg-slate-200 text-slate-700 px-2 py-0.5 rounded font-semibold truncate" x-text="modalProduct ? (modalProduct.sku ? 'SKU: ' + modalProduct.sku : 'ID: ' + modalProduct.id) : ''"></span>
         </div>
-        <button @click="modalOpen = false" class="shrink-0 w-8 h-8 flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 text-xl font-bold leading-none transition" aria-label="Cerrar">✕</button>
+        <button type="button" @click="closeProductModal()" class="shrink-0 w-8 h-8 flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 text-xl font-bold leading-none transition" aria-label="Cerrar detalle">✕</button>
       </div>
 
       <!-- Modal Body -->
@@ -661,7 +712,7 @@
               <span x-show="modalProduct?.brand" class="text-[11px] font-bold uppercase tracking-wider bg-slate-100 text-slate-700 px-2 py-0.5 rounded border border-slate-200" x-text="'Marca: ' + modalProduct?.brand"></span>
               <span x-show="modalProduct?.categories_text" class="text-[11px] text-slate-500 bg-slate-50 px-2 py-0.5 rounded border border-slate-200/70 break-words" x-text="modalProduct?.categories_text"></span>
             </div>
-            <h2 class="text-lg font-bold text-slate-900 leading-snug mb-3" x-text="modalProduct?.name"></h2>
+            <h2 id="product-dialog-title" class="text-lg font-bold text-slate-900 leading-snug mb-3" x-text="modalProduct?.name"></h2>
 
             <!-- Price -->
             <div class="mb-4 bg-slate-50 p-3.5 rounded-xl border border-slate-200 flex items-baseline justify-between">
@@ -848,8 +899,7 @@
           </div>
         </div>
       </div>
-    </div>
-  </div>
+  </dialog>
 
   <!-- DRAWER: CARTS & BUDGETS -->
   <div 
@@ -1172,14 +1222,476 @@
     </div>
   </div>
 
+  <!-- DIALOG NATIVO: BANDEJA DE REVISIÓN DE MATCHEOS (SOLO REVISORES) -->
+  <dialog
+    id="match-review-dialog"
+    closedby="any"
+    aria-labelledby="match-review-title"
+    class="modal-flex bg-white rounded-2xl shadow-2xl max-w-5xl w-[96vw] max-h-[92vh] flex-col overflow-hidden border border-slate-200 p-0 text-slate-800"
+  >
+    <!-- Header -->
+    <div class="px-5 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3 shrink-0">
+      <div>
+        <div class="flex flex-wrap items-center gap-2">
+          <h1 id="match-review-title" class="text-base sm:text-lg font-bold text-slate-900">⚖️ Revisión de Productos Iguales</h1>
+          <span class="text-[11px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800" x-text="(matchSummary?.pending ?? matchStatus.pendingCount ?? 0) + ' pendientes'"></span>
+          <span class="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800" x-text="(matchSummary?.confirmedGroups ?? matchStatus.confirmedGroupsCount ?? 0) + ' grupos activos'"></span>
+        </div>
+        <p class="text-xs text-slate-500 mt-0.5">Todo cambio es reversible: podés deshacer, desvincular un ítem o disolver un grupo en cualquier momento.</p>
+      </div>
+      <button
+        type="button"
+        @click="closeMatchReviewDialog()"
+        class="text-slate-400 hover:text-slate-700 text-xl font-bold p-1 leading-none shrink-0"
+        aria-label="Cerrar revisión"
+      >
+        ✕
+      </button>
+    </div>
+
+    <!-- Inline Undo Banner inside dialog top-layer (estado plano, sin callbacks) -->
+    <div
+      x-show="reviewUndo.show"
+      :hidden="!reviewUndo.show"
+      class="px-5 py-2.5 bg-slate-900 text-white text-xs flex items-center justify-between gap-3 shrink-0"
+    >
+      <span class="font-medium" x-text="reviewUndo.message"></span>
+      <div class="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          @click="triggerReviewUndo()"
+          class="px-3 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-900 font-extrabold transition"
+        >
+          ↩ Deshacer
+        </button>
+        <button type="button" @click="dismissReviewUndo()" class="text-slate-400 hover:text-white px-1" aria-label="Ocultar aviso">✕</button>
+      </div>
+    </div>
+
+    <!-- Accessible Tabs -->
+    <div role="tablist" aria-label="Secciones de revisión" class="flex items-center gap-1 px-4 border-b border-slate-200 bg-white overflow-x-auto shrink-0">
+      <button
+        type="button"
+        role="tab"
+        id="tab-pending"
+        :aria-selected="reviewTab === 'pending' ? 'true' : 'false'"
+        @click="switchReviewTab('pending')"
+        class="px-3.5 py-3 text-xs font-bold whitespace-nowrap transition"
+        :class="reviewTab === 'pending' ? 'text-indigo-700' : 'text-slate-500 hover:text-slate-800'"
+      >
+        Pendientes (<span x-text="matchSummary?.pending ?? matchStatus.pendingCount ?? 0"></span>)
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-groups"
+        :aria-selected="reviewTab === 'groups' ? 'true' : 'false'"
+        @click="switchReviewTab('groups')"
+        class="px-3.5 py-3 text-xs font-bold whitespace-nowrap transition"
+        :class="reviewTab === 'groups' ? 'text-emerald-700' : 'text-slate-500 hover:text-slate-800'"
+      >
+        Confirmados (<span x-text="matchSummary?.confirmedGroups ?? matchStatus.confirmedGroupsCount ?? 0"></span>)
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-rejected"
+        :aria-selected="reviewTab === 'rejected' ? 'true' : 'false'"
+        @click="switchReviewTab('rejected')"
+        class="px-3.5 py-3 text-xs font-bold whitespace-nowrap transition"
+        :class="reviewTab === 'rejected' ? 'text-rose-700' : 'text-slate-500 hover:text-slate-800'"
+      >
+        Rechazados (<span x-text="matchSummary?.rejected || 0"></span>)
+      </button>
+      <template x-if="matchStatus.isOwner">
+        <button
+          type="button"
+          role="tab"
+          id="tab-reviewers"
+          :aria-selected="reviewTab === 'reviewers' ? 'true' : 'false'"
+          @click="switchReviewTab('reviewers')"
+          class="px-3.5 py-3 text-xs font-bold whitespace-nowrap transition"
+          :class="reviewTab === 'reviewers' ? 'text-slate-900' : 'text-slate-500 hover:text-slate-800'"
+        >
+          🔑 Accesos
+        </button>
+      </template>
+    </div>
+
+    <!-- Body -->
+    <div class="p-4 sm:p-5 overflow-y-auto custom-scrollbar flex-1 bg-slate-50/70">
+
+      <!-- TAB 1: PENDIENTES -->
+      <div role="tabpanel" aria-labelledby="tab-pending" x-show="reviewTab === 'pending'" :hidden="reviewTab !== 'pending'">
+        <div class="bg-white p-3 rounded-xl border border-slate-200 mb-4 flex flex-col lg:flex-row gap-2.5 items-stretch lg:items-center justify-between">
+          <div class="flex flex-wrap items-center gap-2 flex-1">
+            <select
+              x-model="reviewFilters.tier"
+              @change="loadReviewCandidates(1)"
+              class="px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded-lg bg-slate-50"
+            >
+              <option value="">Todos los Tiers</option>
+              <option value="A" x-text="'Alta confianza (A) · ' + (matchSummary?.pendingTierA || 0)"></option>
+              <option value="B" x-text="'Media (B) · ' + (matchSummary?.pendingTierB || 0)"></option>
+            </select>
+
+            <select
+              x-model="reviewFilters.brand"
+              @change="loadReviewCandidates(1)"
+              class="px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded-lg bg-slate-50 max-w-[190px]"
+            >
+              <option value="">Todas las marcas</option>
+              <template x-for="b in (matchSummary?.topBrands || [])" :key="b.brand">
+                <option :value="b.brand" x-text="b.brand + ' (' + b.count + ')'"></option>
+              </template>
+            </select>
+
+            <input
+              type="text"
+              x-model="reviewFilters.search"
+              @input.debounce.300ms="loadReviewCandidates(1)"
+              placeholder="Buscar por nombre, SKU, código..."
+              class="flex-1 min-w-[180px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+          </div>
+
+          <button
+            type="button"
+            @click="approveTierABatch()"
+            :disabled="reviewBusy || !reviewCandidates.some(c => c.tier === 'A')"
+            class="px-3.5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 rounded-lg shadow-xs transition shrink-0"
+          >
+            ✓ Aprobar lote Tier A visibles
+          </button>
+        </div>
+
+        <template x-if="reviewLoading">
+          <div class="py-12 text-center text-sm text-slate-500">Cargando candidatos...</div>
+        </template>
+
+        <template x-if="!reviewLoading && reviewCandidates.length === 0">
+          <div class="py-12 text-center bg-white rounded-xl border border-dashed border-slate-300 text-sm text-slate-500">
+            No hay candidatos pendientes con estos filtros.
+          </div>
+        </template>
+
+        <div class="flex flex-col gap-3" x-show="!reviewLoading && reviewCandidates.length > 0">
+          <template x-for="cand in reviewCandidates" :key="cand.id">
+            <div class="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+              <!-- Candidate Card Header -->
+              <div class="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span
+                    class="font-extrabold px-2 py-0.5 rounded-md"
+                    :class="cand.tier === 'A' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'"
+                    x-text="'Tier ' + cand.tier"
+                  ></span>
+                  <span x-show="cand.brand" class="font-bold bg-slate-200 text-slate-800 px-2 py-0.5 rounded-md" x-text="cand.brand"></span>
+                  <span class="text-slate-600 bg-slate-100 px-2 py-0.5 rounded-md" x-text="cand.presentation"></span>
+                  <span x-show="cand.via_unit_conversion" class="font-bold bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-md">📏 Conv. pulg/cm/mm</span>
+                  <span x-show="(cand.spread_pct || cand.price_diff_pct) > 0" class="font-bold bg-sky-100 text-sky-800 px-2 py-0.5 rounded-md" x-text="'Dif. ' + (cand.spread_pct || cand.price_diff_pct) + '%'"></span>
+                  <span class="text-slate-500 ml-1" x-text="cand.match_reason"></span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <button
+                    type="button"
+                    @click="approveCandidateCard(cand)"
+                    :disabled="reviewBusy || getCandidateSelectedUids(cand).length < 2"
+                    class="px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 rounded-lg transition"
+                    x-text="getCandidateSelectedUids(cand).length === cand.items.length ? '✓ Son iguales' : ('✓ Aprobar seleccionados (' + getCandidateSelectedUids(cand).length + ')')"
+                  ></button>
+                  <button
+                    type="button"
+                    @click="rejectCandidateCard(cand)"
+                    :disabled="reviewBusy"
+                    class="px-3 py-1.5 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition"
+                  >
+                    ✕ No son iguales
+                  </button>
+                </div>
+              </div>
+
+              <!-- Candidate Items -->
+              <div class="divide-y divide-slate-100">
+                <template x-for="item in cand.items" :key="item.uid">
+                  <div class="px-4 py-2.5 flex items-center gap-3 hover:bg-slate-50 transition">
+                    <input
+                      type="checkbox"
+                      :checked="isCandidateItemSelected(cand.id, item.uid)"
+                      @change="toggleCandidateItem(cand.id, item.uid)"
+                      title="Incluir este producto en la confirmación"
+                      class="rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer shrink-0"
+                    />
+                    <button
+                      type="button"
+                      @click="openProductModal(item)"
+                      class="flex-1 min-w-0 flex items-center gap-3 text-left group cursor-pointer"
+                      title="Ver producto en grande"
+                    >
+                      <img :src="item.image_url" :alt="item.name" class="w-11 h-11 rounded-lg object-contain bg-slate-100 border border-slate-200 p-0.5 shrink-0 group-hover:ring-2 group-hover:ring-brand-400 transition" onerror="this.style.display='none'" />
+                      <div class="flex-1 min-w-0">
+                        <div class="flex items-center gap-1.5 mb-0.5 flex-wrap">
+                          <span class="text-[10px] font-bold px-1.5 py-0.5 rounded text-white" :class="getProviderBadgeClass(item.provider)" x-text="item.provider"></span>
+                          <span class="font-mono text-[11px] text-slate-500" x-text="item.sku ? 'SKU: ' + item.sku : 'ID: ' + item.id"></span>
+                          <span class="text-[10px] font-semibold" :class="item.is_in_stock ? 'text-emerald-700' : 'text-rose-600'" x-text="item.is_in_stock ? 'En stock' : 'Sin stock'"></span>
+                          <span class="text-[10px] text-brand-600 font-semibold opacity-0 group-hover:opacity-100 transition">🔍 Ver detalle</span>
+                        </div>
+                        <div class="text-xs sm:text-sm font-semibold text-slate-800 group-hover:text-brand-600 truncate transition" x-text="item.name"></div>
+                      </div>
+                      <div class="text-right shrink-0">
+                        <div class="text-sm font-black text-slate-900" x-text="item.price > 0 ? formatCurrency(item.price) : 'Consultar'"></div>
+                        <div x-show="item.price > 0 && item.price_neto" class="text-[10px] text-slate-500" x-text="'Neto: ' + formatCurrency(item.price_neto)"></div>
+                      </div>
+                    </button>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <!-- Pagination -->
+        <div class="mt-4 flex items-center justify-between text-xs text-slate-600" x-show="reviewTotal > reviewLimit">
+          <button
+            type="button"
+            @click="loadReviewCandidates(Math.max(1, reviewPage - 1))"
+            :disabled="reviewPage <= 1"
+            class="px-3 py-1.5 bg-white border border-slate-300 rounded-lg font-semibold disabled:opacity-40"
+          >
+            ← Anterior
+          </button>
+          <span x-text="'Página ' + reviewPage + ' de ' + Math.max(1, Math.ceil(reviewTotal / reviewLimit)) + ' (' + reviewTotal + ' candidatos)'"></span>
+          <button
+            type="button"
+            @click="loadReviewCandidates(reviewPage + 1)"
+            :disabled="reviewPage >= Math.ceil(reviewTotal / reviewLimit)"
+            class="px-3 py-1.5 bg-white border border-slate-300 rounded-lg font-semibold disabled:opacity-40"
+          >
+            Siguiente →
+          </button>
+        </div>
+      </div>
+
+      <!-- TAB 2: GRUPOS CONFIRMADOS (DESVINCULAR / DISOLVER) -->
+      <div role="tabpanel" aria-labelledby="tab-groups" x-show="reviewTab === 'groups'" :hidden="reviewTab !== 'groups'">
+        <div class="bg-white p-3 rounded-xl border border-slate-200 mb-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+          <input
+            type="text"
+            x-model="groupsQuery"
+            @input.debounce.300ms="loadConfirmedGroups(1)"
+            placeholder="Filtrar grupos confirmados por producto, SKU o marca..."
+            class="flex-1 px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          />
+          <select
+            x-model="groupsSource"
+            @change="loadConfirmedGroups(1)"
+            class="px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded-lg bg-slate-50"
+          >
+            <option value="">Todos los orígenes</option>
+            <option value="manual">Manuales / Revisados</option>
+            <option value="auto">Automáticos (auto_link)</option>
+          </select>
+        </div>
+
+        <template x-if="groupsLoading">
+          <div class="py-12 text-center text-sm text-slate-500">Cargando grupos confirmados...</div>
+        </template>
+
+        <template x-if="!groupsLoading && confirmedGroups.length === 0">
+          <div class="py-12 text-center bg-white rounded-xl border border-dashed border-slate-300 text-sm text-slate-500">
+            No se encontraron grupos confirmados con ese filtro.
+          </div>
+        </template>
+
+        <div class="flex flex-col gap-3" x-show="!groupsLoading && confirmedGroups.length > 0">
+          <template x-for="grp in confirmedGroups" :key="grp.group_key">
+            <div class="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+              <div class="px-4 py-2.5 bg-emerald-50/60 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span
+                      class="text-[10px] font-bold px-2 py-0.5 rounded uppercase"
+                      :class="grp.source === 'auto' ? 'bg-slate-200 text-slate-700' : 'bg-emerald-100 text-emerald-800'"
+                      x-text="grp.source === 'auto' ? 'Auto' : grp.source === 'mixed' ? 'Mixto' : 'Manual'"
+                    ></span>
+                    <span class="font-mono text-[10px] text-slate-500 truncate max-w-[200px]" x-text="grp.group_key"></span>
+                    <span x-show="grp.brand" class="text-xs font-bold text-slate-700" x-text="grp.brand"></span>
+                    <span x-show="grp.spread_pct > 0" class="text-xs font-bold text-sky-800 bg-sky-100 px-2 py-0.5 rounded" x-text="'Ahorro ' + grp.spread_pct + '%'"></span>
+                  </div>
+                  <div class="text-sm font-bold text-slate-900 truncate mt-0.5" x-text="grp.label"></div>
+                </div>
+                <button
+                  type="button"
+                  @click="dissolveGroupFromReview(grp.group_key)"
+                  :disabled="reviewBusy"
+                  class="px-3 py-1.5 text-xs font-bold text-rose-700 bg-white hover:bg-rose-50 border border-rose-300 rounded-lg transition shrink-0"
+                >
+                  🗑️ Disolver grupo
+                </button>
+              </div>
+              <div class="divide-y divide-slate-100">
+                <template x-for="item in grp.items" :key="item.uid">
+                  <div class="px-4 py-2 flex items-center justify-between gap-3 hover:bg-slate-50">
+                    <button type="button" @click="openProductModal(item)" class="min-w-0 flex-1 text-left group cursor-pointer" title="Ver producto en grande">
+                      <span class="text-[10px] font-bold px-1.5 py-0.5 rounded text-white mr-1.5" :class="getProviderBadgeClass(item.provider)" x-text="item.provider"></span>
+                      <span class="font-mono text-[11px] text-slate-500 mr-1.5" x-text="item.sku"></span>
+                      <span class="text-xs font-semibold text-slate-800 group-hover:text-brand-600 transition" x-text="item.name"></span>
+                    </button>
+                    <div class="flex items-center gap-2 shrink-0">
+                      <span class="text-xs font-black text-slate-900" x-text="item.price > 0 ? formatCurrency(item.price) : 'Consultar'"></span>
+                      <button
+                        type="button"
+                        @click="unlinkFromReview(grp.group_key, item.uid)"
+                        :disabled="reviewBusy"
+                        class="px-2 py-1 text-[11px] font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md"
+                      >
+                        ✂️ Quitar
+                      </button>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <div class="mt-4 flex items-center justify-between text-xs text-slate-600" x-show="groupsTotal > 20">
+          <button type="button" @click="loadConfirmedGroups(Math.max(1, groupsPage - 1))" :disabled="groupsPage <= 1" class="px-3 py-1.5 bg-white border border-slate-300 rounded-lg font-semibold disabled:opacity-40">← Anterior</button>
+          <span x-text="'Página ' + groupsPage + ' de ' + Math.max(1, Math.ceil(groupsTotal / 20))"></span>
+          <button type="button" @click="loadConfirmedGroups(groupsPage + 1)" :disabled="groupsPage >= Math.ceil(groupsTotal / 20)" class="px-3 py-1.5 bg-white border border-slate-300 rounded-lg font-semibold disabled:opacity-40">Siguiente →</button>
+        </div>
+      </div>
+
+      <!-- TAB 3: RECHAZADOS (REABRIR / DESHACER) -->
+      <div role="tabpanel" aria-labelledby="tab-rejected" x-show="reviewTab === 'rejected'" :hidden="reviewTab !== 'rejected'">
+        <div class="bg-white p-3 rounded-xl border border-slate-200 mb-4 flex items-center gap-2">
+          <input
+            type="text"
+            x-model="rejectedQuery"
+            @input.debounce.300ms="loadRejectedCandidates(1)"
+            placeholder="Buscar en rechazados..."
+            class="flex-1 px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+          />
+        </div>
+
+        <template x-if="rejectedLoading">
+          <div class="py-12 text-center text-sm text-slate-500">Cargando rechazados...</div>
+        </template>
+
+        <template x-if="!rejectedLoading && rejectedCandidates.length === 0">
+          <div class="py-12 text-center bg-white rounded-xl border border-dashed border-slate-300 text-sm text-slate-500">
+            No hay candidatos rechazados.
+          </div>
+        </template>
+
+        <div class="flex flex-col gap-3" x-show="!rejectedLoading && rejectedCandidates.length > 0">
+          <template x-for="cand in rejectedCandidates" :key="cand.id">
+            <div class="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+              <div class="px-4 py-2.5 bg-rose-50/50 border-b border-slate-200 flex items-center justify-between gap-2">
+                <div class="text-xs">
+                  <span class="font-bold text-slate-800" x-text="cand.brand"></span>
+                  <span class="text-slate-500 ml-2" x-text="cand.match_reason"></span>
+                </div>
+                <button
+                  type="button"
+                  @click="reopenRejectedCandidate(cand.id)"
+                  :disabled="reviewBusy"
+                  class="px-3 py-1.5 text-xs font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg transition"
+                >
+                  ↩ Reabrir a pendientes
+                </button>
+              </div>
+              <div class="divide-y divide-slate-100">
+                <template x-for="item in cand.items" :key="item.uid">
+                  <div class="px-4 py-2 flex items-center justify-between gap-2 text-xs hover:bg-slate-50">
+                    <button type="button" @click="openProductModal(item)" class="truncate text-left group cursor-pointer" title="Ver producto en grande">
+                      <span class="text-[10px] font-bold px-1.5 py-0.5 rounded text-white mr-1.5" :class="getProviderBadgeClass(item.provider)" x-text="item.provider"></span>
+                      <span class="font-semibold text-slate-800 group-hover:text-brand-600 transition" x-text="item.name"></span>
+                    </button>
+                    <span class="font-bold text-slate-900 shrink-0" x-text="item.price > 0 ? formatCurrency(item.price) : 'Consultar'"></span>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- TAB 4: ACCESOS (SOLO OWNER) -->
+      <template x-if="matchStatus.isOwner">
+        <div role="tabpanel" aria-labelledby="tab-reviewers" x-show="reviewTab === 'reviewers'" :hidden="reviewTab !== 'reviewers'">
+          <div class="bg-white p-4 rounded-xl border border-slate-200 mb-4">
+            <h2 class="text-sm font-bold text-slate-900 mb-1">Habilitar otro usuario para revisar matcheos</h2>
+            <p class="text-xs text-slate-500 mb-3">Ingresá el correo electrónico del usuario registrado en la web.</p>
+            <form @submit.prevent="addNewReviewer()" class="flex flex-col sm:flex-row gap-2">
+              <input
+                type="email"
+                x-model="newReviewerEmail"
+                placeholder="email@ejemplo.com"
+                required
+                class="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <button
+                type="submit"
+                class="px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition"
+              >
+                ＋ Dar acceso
+              </button>
+            </form>
+          </div>
+
+          <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            <div class="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700">
+              Usuarios habilitados
+            </div>
+            <div class="divide-y divide-slate-100">
+              <template x-for="rev in reviewersList" :key="rev.email">
+                <div class="px-4 py-3 flex items-center justify-between gap-3">
+                  <div>
+                    <div class="text-xs sm:text-sm font-bold text-slate-900" x-text="rev.email"></div>
+                    <div class="text-[11px] text-slate-500" x-text="rev.role === 'owner' ? 'Propietario principal' : ('Habilitado por ' + (rev.added_by || 'owner'))"></div>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <span
+                      class="text-[11px] font-bold px-2 py-0.5 rounded-full"
+                      :class="rev.role === 'owner' ? 'bg-indigo-100 text-indigo-800' : 'bg-slate-100 text-slate-700'"
+                      x-text="rev.role === 'owner' ? 'Propietario' : 'Revisor'"
+                    ></span>
+                    <button
+                      x-show="rev.role !== 'owner'"
+                      type="button"
+                      @click="removeExistingReviewer(rev.email)"
+                      class="px-2.5 py-1 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg"
+                    >
+                      Revocar
+                    </button>
+                  </div>
+                </div>
+              </template>
+            </div>
+          </div>
+        </div>
+      </template>
+
+    </div>
+  </dialog>
+
   <!-- TOAST NOTIFICATION -->
   <div 
     x-show="toast.show" 
     x-transition 
-    class="fixed bottom-5 right-5 z-50 bg-slate-900 text-white text-xs font-semibold px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2 border border-slate-700"
+    class="fixed bottom-5 right-5 z-50 bg-slate-900 text-white text-xs font-semibold px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2.5 border border-slate-700"
   >
     <span x-text="toast.icon || '✓'"></span>
     <span x-text="toast.message"></span>
+    <template x-if="toast.undoCandidateId">
+      <button
+        type="button"
+        @click="triggerToastUndo()"
+        class="ml-1 px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-900 font-extrabold transition"
+        x-text="toast.undoLabel || 'Deshacer'"
+      ></button>
+    </template>
   </div>
 
   <!-- JAVASCRIPT APPLICATION LOGIC -->
@@ -1225,11 +1737,37 @@
         optimizerExpanded: true,
         lastCartSnapshot: null,
 
-        // Admin Linking (Solo eugenioazurmendi@gmail.com)
+        // Admin Linking (Owner + Revisores habilitados)
         adminLinkOpen: false,
         adminLinkQuery: '',
         adminLinkResults: [],
         adminLinkLoading: false,
+
+        // Matcheos y Revisión
+        matchStatus: { isReviewer: false, isOwner: false, role: null, email: null, pendingCount: 0, pendingTierA: 0, pendingTierB: 0, confirmedGroupsCount: 0 },
+        matchSummary: null,
+        reviewTab: 'pending',
+        reviewLoading: false,
+        reviewBusy: false,
+        reviewCandidates: [],
+        reviewTotal: 0,
+        reviewPage: 1,
+        reviewLimit: 20,
+        reviewFilters: { tier: '', brand: '', search: '' },
+        candidateSelections: {},
+        reviewUndo: { show: false, message: '', candidateId: null, undoMessage: '' },
+        reviewUndoTimer: null,
+        confirmedGroups: [],
+        groupsTotal: 0,
+        groupsPage: 1,
+        groupsQuery: '',
+        groupsSource: '',
+        groupsLoading: false,
+        rejectedCandidates: [],
+        rejectedQuery: '',
+        rejectedLoading: false,
+        reviewersList: [],
+        newReviewerEmail: '',
 
         // Autenticación (Better Auth)
         currentUser: null,
@@ -1243,15 +1781,35 @@
         authLoading: false,
         authForm: { name: '', email: '', password: '' },
 
-        // Toast
-        toast: { show: false, message: '', icon: '✓' },
+        // Toast (solo datos planos en estado reactivo)
+        toast: { show: false, message: '', icon: '✓', undoLabel: '', undoCandidateId: null, undoMessage: '' },
+        toastTimer: null,
 
-        showToast(message, icon = '✓') {
-          this.toast = { show: true, message, icon };
-          setTimeout(() => { this.toast.show = false; }, 3000);
+        showToast(message, icon = '✓', undoConfig = null) {
+          if (this.toastTimer) clearTimeout(this.toastTimer);
+          const candidateId = undoConfig && undoConfig.candidateId ? undoConfig.candidateId : null;
+          const undoMessage = undoConfig && undoConfig.undoMessage ? undoConfig.undoMessage : 'Acción deshecha';
+          const undoLabel = undoConfig && undoConfig.undoLabel ? undoConfig.undoLabel : 'Deshacer';
+          this.toast = { show: true, message, icon, undoLabel, undoCandidateId: candidateId, undoMessage };
+          const ms = candidateId ? 6000 : 3000;
+          this.toastTimer = setTimeout(() => {
+            this.toast.show = false;
+            this.toast.undoCandidateId = null;
+          }, ms);
+        },
+
+        async triggerToastUndo() {
+          const candId = this.toast.undoCandidateId;
+          const undoMsg = this.toast.undoMessage || 'Acción deshecha';
+          this.toast.show = false;
+          this.toast.undoCandidateId = null;
+          if (candId) {
+            await this.reopenCandidateAction(candId, undoMsg);
+          }
         },
 
         async init() {
+          this.setupDialogBackdrops();
           // Detectar retorno de restablecimiento de contraseña (?token=...)
           const params = new URLSearchParams(window.location.search);
           if (params.get('token')) {
@@ -1939,6 +2497,20 @@
           this.$nextTick ? this.$nextTick(checkSentinel) : setTimeout(checkSentinel, 50);
         },
 
+        setupDialogBackdrops() {
+          for (const id of ['product-detail-dialog', 'match-review-dialog']) {
+            const dlg = document.getElementById(id);
+            if (!dlg || dlg._backdropBound) continue;
+            dlg._backdropBound = true;
+            let downOnBackdrop = false;
+            dlg.addEventListener('pointerdown', (e) => { downOnBackdrop = e.target === dlg; });
+            dlg.addEventListener('pointerup', (e) => {
+              if (downOnBackdrop && e.target === dlg) dlg.close();
+              downOnBackdrop = false;
+            });
+          }
+        },
+
         async checkSession() {
           try {
             const res = await fetch('/api/auth/get-session', { credentials: 'include' });
@@ -1951,6 +2523,7 @@
           } catch (e) {
             this.currentUser = null;
           }
+          await this.loadMatchStatus();
         },
 
         async submitAuth() {
@@ -2025,7 +2598,7 @@
             this.authModalOpen = false;
             this.authForm = { name: '', email: '', password: '' };
             this.showToast(this.authTab === 'login' ? '¡Bienvenido nuevamente!' : '¡Cuenta creada con éxito!', '👋');
-            await this.loadCarts();
+            await Promise.all([this.loadCarts(), this.loadMatchStatus()]);
           } catch (e) {
             this.authError = 'No se pudo conectar con el servidor de autenticación.';
           } finally {
@@ -2056,6 +2629,8 @@
               body: JSON.stringify({})
             });
             this.currentUser = null;
+            this.matchStatus = { isReviewer: false, isOwner: false, role: null, email: null, pendingCount: 0, pendingTierA: 0, pendingTierB: 0, confirmedGroupsCount: 0 };
+            this.closeMatchReviewDialog();
             this.showToast('Sesión cerrada correctamente', '🚪');
             await this.loadCarts();
           } catch (e) {
@@ -2112,7 +2687,7 @@
         },
 
         isAdminUser() {
-          return String(this.currentUser?.email || '').trim().toLowerCase() === 'eugenioazurmendi@gmail.com';
+          return Boolean(this.matchStatus?.isReviewer);
         },
 
         async setProvider(name) {
@@ -2236,6 +2811,8 @@
             this.modalSelectedPrice = p.price;
           }
           this.modalOpen = true;
+          const dlg = document.getElementById('product-detail-dialog');
+          if (dlg && !dlg.open) dlg.showModal();
           if (p?.uid && p.description === undefined) {
             fetch(`/api/product/${encodeURIComponent(p.uid)}`)
               .then(r => r.ok ? r.json() : null)
@@ -2247,6 +2824,16 @@
               })
               .catch(() => {});
           }
+        },
+
+        closeProductModal() {
+          this.modalOpen = false;
+          const dlg = document.getElementById('product-detail-dialog');
+          if (dlg && dlg.open) dlg.close();
+        },
+
+        onProductDialogClose() {
+          this.modalOpen = false;
         },
 
         async switchModalToOffer(uid) {
@@ -2329,12 +2916,8 @@
             if (refreshed.ok) {
               this.modalProduct = await refreshed.json();
             }
-            if (this._localCatalog) {
-              await this.refreshLocalLinksFromServer();
-            }
             await this.searchAdminLinkCandidates();
-            await this.performSearch(1, true);
-            await this.loadCartOptimization();
+            await this.syncAfterLinksMutation();
           } catch (e) {
             alert('No se pudo vincular el producto');
           }
@@ -2359,11 +2942,7 @@
             if (refreshed.ok) {
               this.modalProduct = await refreshed.json();
             }
-            if (this._localCatalog) {
-              await this.refreshLocalLinksFromServer();
-            }
-            await this.performSearch(1, true);
-            await this.loadCartOptimization();
+            await this.syncAfterLinksMutation();
           } catch (e) {
             alert('No se pudo desvincular el producto');
           }
@@ -2446,7 +3025,7 @@
             permalink: p.permalink
           });
 
-          this.modalOpen = false;
+          this.closeProductModal();
         },
 
         // Carritos
@@ -2643,6 +3222,8 @@
           }
           this.currentUser = null;
           this.activeCartId = null;
+          this.matchStatus = { isReviewer: false, isOwner: false, role: null, email: null, pendingCount: 0, pendingTierA: 0, pendingTierB: 0, confirmedGroupsCount: 0 };
+          this.closeMatchReviewDialog();
           this.showToast('Cuenta eliminada', '👋');
           await this.loadCarts();
         },
@@ -2769,6 +3350,421 @@
           const ok = document.execCommand('copy');
           document.body.removeChild(ta);
           if (!ok) throw new Error('copy failed');
+        },
+
+        // ----------------- Revisión de Matcheos & Permisos -----------------
+
+        async loadMatchStatus() {
+          try {
+            const res = await fetch('/api/matches/me', { credentials: 'include', cache: 'no-store' });
+            if (res.ok) {
+              this.matchStatus = await res.json();
+            }
+          } catch (e) {
+            // Silencioso
+          }
+        },
+
+        async loadReviewSummary() {
+          if (!this.matchStatus?.isReviewer) return;
+          try {
+            const res = await fetch('/api/matches/candidates/summary', { credentials: 'include', cache: 'no-store' });
+            if (res.ok) {
+              this.matchSummary = await res.json();
+              this.matchStatus.pendingCount = this.matchSummary.pending ?? this.matchStatus.pendingCount;
+              this.matchStatus.confirmedGroupsCount = this.matchSummary.confirmedGroups ?? this.matchStatus.confirmedGroupsCount;
+            }
+          } catch (e) {
+            console.error('Error cargando resumen de candidatos', e);
+          }
+        },
+
+        async syncAfterLinksMutation() {
+          if (this._localCatalog) {
+            await this.refreshLocalLinksFromServer();
+          }
+          await Promise.all([
+            this.refreshCurrentViewSilently(),
+            this.loadCartOptimization(),
+            this.loadMatchStatus(),
+            this.loadReviewSummary(),
+          ]);
+        },
+
+        async openMatchReviewDialog() {
+          if (!this.matchStatus?.isReviewer) return;
+          const dlg = document.getElementById('match-review-dialog');
+          if (dlg && !dlg.open) dlg.showModal();
+          this.reviewTab = 'pending';
+          await Promise.all([
+            this.loadReviewSummary(),
+            this.loadReviewCandidates(1),
+          ]);
+        },
+
+        closeMatchReviewDialog() {
+          const dlg = document.getElementById('match-review-dialog');
+          if (dlg && dlg.open) dlg.close();
+        },
+
+        setReviewUndo(message, candidateId, undoMessage) {
+          if (this.reviewUndoTimer) clearTimeout(this.reviewUndoTimer);
+          this.reviewUndo = {
+            show: true,
+            message: String(message || ''),
+            candidateId: candidateId || null,
+            undoMessage: String(undoMessage || 'Acción deshecha'),
+          };
+          this.reviewUndoTimer = setTimeout(() => {
+            this.dismissReviewUndo();
+          }, 7000);
+        },
+
+        dismissReviewUndo() {
+          if (this.reviewUndoTimer) {
+            clearTimeout(this.reviewUndoTimer);
+            this.reviewUndoTimer = null;
+          }
+          this.reviewUndo = { show: false, message: '', candidateId: null, undoMessage: '' };
+        },
+
+        async triggerReviewUndo() {
+          const candId = this.reviewUndo?.candidateId;
+          const undoMsg = this.reviewUndo?.undoMessage || 'Acción deshecha';
+          this.dismissReviewUndo();
+          if (candId) {
+            await this.reopenCandidateAction(candId, undoMsg);
+          }
+        },
+
+        async switchReviewTab(tab) {
+          this.reviewTab = tab;
+          if (tab === 'pending') {
+            await Promise.all([this.loadReviewSummary(), this.loadReviewCandidates(1)]);
+          } else if (tab === 'groups') {
+            await this.loadConfirmedGroups(1);
+          } else if (tab === 'rejected') {
+            await this.loadRejectedCandidates(1);
+          } else if (tab === 'reviewers' && this.matchStatus?.isOwner) {
+            await this.loadReviewers();
+          }
+        },
+
+        async loadReviewCandidates(page = 1) {
+          this.reviewLoading = true;
+          this.reviewPage = page;
+          try {
+            const offset = Math.max(0, (page - 1) * this.reviewLimit);
+            const params = new URLSearchParams({
+              status: 'pending',
+              tier: this.reviewFilters.tier || '',
+              brand: this.reviewFilters.brand || '',
+              search: this.reviewFilters.search || '',
+              limit: String(this.reviewLimit),
+              offset: String(offset),
+            });
+            const res = await fetch(`/api/matches/candidates?${params}`, { credentials: 'include', cache: 'no-store' });
+            if (res.ok) {
+              const data = await res.json();
+              this.reviewCandidates = data.candidates || [];
+              this.reviewTotal = data.total || 0;
+              const sel = {};
+              for (const c of this.reviewCandidates) {
+                sel[c.id] = c.items.map(i => i.uid);
+              }
+              this.candidateSelections = sel;
+            }
+          } catch (e) {
+            console.error('Error cargando candidatos', e);
+          } finally {
+            this.reviewLoading = false;
+          }
+        },
+
+        isCandidateItemSelected(candId, uid) {
+          const list = this.candidateSelections[candId];
+          return Array.isArray(list) ? list.includes(uid) : true;
+        },
+
+        toggleCandidateItem(candId, uid) {
+          const cur = this.candidateSelections[candId] || [];
+          if (cur.includes(uid)) {
+            this.candidateSelections[candId] = cur.filter(u => u !== uid);
+          } else {
+            this.candidateSelections[candId] = [...cur, uid];
+          }
+        },
+
+        getCandidateSelectedUids(cand) {
+          return this.candidateSelections[cand.id] || cand.items.map(i => i.uid);
+        },
+
+        async approveCandidateCard(cand) {
+          const uids = this.getCandidateSelectedUids(cand);
+          if (uids.length < 2) return;
+          this.reviewBusy = true;
+          try {
+            const res = await fetch(`/api/matches/candidates/${cand.id}/approve`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
+              body: JSON.stringify({ uids })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              alert(data.error || 'Error al aprobar candidato');
+              return;
+            }
+            this.reviewCandidates = this.reviewCandidates.filter(c => c.id !== cand.id);
+            await this.syncAfterLinksMutation();
+            if (data.splitCandidateId) {
+              await this.loadReviewCandidates(this.reviewPage);
+            } else if (this.reviewCandidates.length === 0) {
+              await this.loadReviewCandidates(Math.max(1, this.reviewPage - 1));
+            }
+            const splitNote = data.splitCandidateId ? ' · Se creó candidato aparte con los destildados' : '';
+            this.setReviewUndo(`Confirmado: ${cand.brand || cand.canonical_name} (${uids.length} provs)${splitNote}`, cand.id, 'Aprobación deshecha');
+            this.showToast(`Matcheo confirmado${splitNote}`, '✓', { candidateId: cand.id, undoMessage: 'Aprobación deshecha' });
+          } catch (e) {
+            alert('Error aprobando candidato');
+          } finally {
+            this.reviewBusy = false;
+          }
+        },
+
+        async rejectCandidateCard(cand) {
+          this.reviewBusy = true;
+          try {
+            const res = await fetch(`/api/matches/candidates/${cand.id}/reject`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
+              body: JSON.stringify({ reason: 'rejected_in_review' })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              alert(data.error || 'Error al rechazar');
+              return;
+            }
+            this.reviewCandidates = this.reviewCandidates.filter(c => c.id !== cand.id);
+            await this.syncAfterLinksMutation();
+            if (this.reviewCandidates.length === 0) {
+              await this.loadReviewCandidates(Math.max(1, this.reviewPage - 1));
+            }
+            this.setReviewUndo(`Rechazado: ${cand.brand || cand.canonical_name}`, cand.id, 'Rechazo deshecho');
+            this.showToast('Candidato rechazado', '✗', { candidateId: cand.id, undoMessage: 'Rechazo deshecho' });
+          } catch (e) {
+            alert('Error rechazando candidato');
+          } finally {
+            this.reviewBusy = false;
+          }
+        },
+
+        async reopenCandidateAction(candId, msg = 'Candidato reabierto a pendientes') {
+          this.reviewBusy = true;
+          try {
+            const res = await fetch(`/api/matches/candidates/${candId}/reopen`, {
+              method: 'POST',
+              credentials: 'include'
+            });
+            if (!res.ok) {
+              const d = await res.json().catch(() => ({}));
+              alert(d.error || 'No se pudo reabrir');
+              return;
+            }
+            await this.syncAfterLinksMutation();
+            if (this.reviewTab === 'pending') await this.loadReviewCandidates(this.reviewPage);
+            if (this.reviewTab === 'rejected') await this.loadRejectedCandidates(1);
+            if (this.reviewTab === 'groups') await this.loadConfirmedGroups(this.groupsPage);
+            this.showToast(msg, '↩');
+          } catch (e) {
+            alert('Error al reabrir candidato');
+          } finally {
+            this.reviewBusy = false;
+          }
+        },
+
+        async approveTierABatch() {
+          const ids = this.reviewCandidates.filter(c => c.tier === 'A').map(c => c.id);
+          if (ids.length === 0) return;
+          if (!confirm(`¿Aprobar los ${ids.length} candidatos Tier A visibles en esta página? (Podés desvincular o disolver cualquiera después)`)) return;
+          this.reviewBusy = true;
+          try {
+            const res = await fetch('/api/matches/candidates/approve-batch', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
+              body: JSON.stringify({ ids })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              alert(data.error || 'Error en aprobación por lote');
+              return;
+            }
+            await Promise.all([
+              this.syncAfterLinksMutation(),
+              this.loadReviewCandidates(1),
+            ]);
+            this.showToast(`Se aprobaron ${data.approvedCount} grupos Tier A`, '✓');
+          } catch (e) {
+            alert('Error en aprobación por lote');
+          } finally {
+            this.reviewBusy = false;
+          }
+        },
+
+        async loadConfirmedGroups(page = 1) {
+          this.groupsLoading = true;
+          this.groupsPage = page;
+          try {
+            const offset = Math.max(0, (page - 1) * 20);
+            const params = new URLSearchParams({
+              search: this.groupsQuery || '',
+              source: this.groupsSource || '',
+              limit: '20',
+              offset: String(offset),
+            });
+            const res = await fetch(`/api/matches/groups?${params}`, { credentials: 'include', cache: 'no-store' });
+            if (res.ok) {
+              const data = await res.json();
+              this.confirmedGroups = data.groups || [];
+              this.groupsTotal = data.total || 0;
+            }
+          } catch (e) {
+            console.error('Error cargando grupos confirmados', e);
+          } finally {
+            this.groupsLoading = false;
+          }
+        },
+
+        async unlinkFromReview(groupKey, uid) {
+          if (!confirm('¿Quitar este producto del grupo? (Se recordará el rechazo para no volver a unirlo)')) return;
+          this.reviewBusy = true;
+          try {
+            const res = await fetch(`/api/matches/groups/${encodeURIComponent(groupKey)}/items/${encodeURIComponent(uid)}`, {
+              method: 'DELETE',
+              credentials: 'include'
+            });
+            if (!res.ok) {
+              const d = await res.json().catch(() => ({}));
+              alert(d.error || 'No se pudo desvincular');
+              return;
+            }
+            await Promise.all([
+              this.syncAfterLinksMutation(),
+              this.loadConfirmedGroups(this.groupsPage),
+            ]);
+            this.showToast('Producto desvinculado', '✂️');
+          } catch (e) {
+            alert('Error al desvincular');
+          } finally {
+            this.reviewBusy = false;
+          }
+        },
+
+        async dissolveGroupFromReview(groupKey) {
+          if (!confirm('¿Disolver todo el grupo? Todos sus productos volverán a mostrarse por separado.')) return;
+          this.reviewBusy = true;
+          try {
+            const res = await fetch(`/api/matches/groups/${encodeURIComponent(groupKey)}`, {
+              method: 'DELETE',
+              credentials: 'include'
+            });
+            if (!res.ok) {
+              const d = await res.json().catch(() => ({}));
+              alert(d.error || 'No se pudo disolver');
+              return;
+            }
+            await Promise.all([
+              this.syncAfterLinksMutation(),
+              this.loadConfirmedGroups(this.groupsPage),
+            ]);
+            this.showToast('Grupo disuelto', '🗑️');
+          } catch (e) {
+            alert('Error al disolver grupo');
+          } finally {
+            this.reviewBusy = false;
+          }
+        },
+
+        async loadRejectedCandidates(page = 1) {
+          this.rejectedLoading = true;
+          try {
+            const offset = Math.max(0, (page - 1) * 30);
+            const params = new URLSearchParams({
+              status: 'rejected',
+              search: this.rejectedQuery || '',
+              limit: '30',
+              offset: String(offset),
+            });
+            const res = await fetch(`/api/matches/candidates?${params}`, { credentials: 'include', cache: 'no-store' });
+            if (res.ok) {
+              const data = await res.json();
+              this.rejectedCandidates = data.candidates || [];
+            }
+          } catch (e) {
+            console.error('Error cargando rechazados', e);
+          } finally {
+            this.rejectedLoading = false;
+          }
+        },
+
+        async reopenRejectedCandidate(candId) {
+          await this.reopenCandidateAction(candId, 'Rechazo deshecho: volvió a pendientes');
+        },
+
+        async loadReviewers() {
+          try {
+            const res = await fetch('/api/matches/reviewers', { credentials: 'include', cache: 'no-store' });
+            if (res.ok) {
+              const data = await res.json();
+              this.reviewersList = Array.isArray(data?.reviewers) ? data.reviewers : (Array.isArray(data) ? data : []);
+            }
+          } catch (e) {
+            console.error('Error cargando revisores', e);
+          }
+        },
+
+        async addNewReviewer() {
+          const email = (this.newReviewerEmail || '').trim().toLowerCase();
+          if (!email) return;
+          try {
+            const res = await fetch('/api/matches/reviewers', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
+              body: JSON.stringify({ email })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              alert(data.error || 'No se pudo habilitar');
+              return;
+            }
+            this.newReviewerEmail = '';
+            await this.loadReviewers();
+            this.showToast(`Acceso otorgado a ${email}`, '🔑');
+          } catch (e) {
+            alert('Error habilitando usuario');
+          }
+        },
+
+        async removeExistingReviewer(email) {
+          if (!confirm(`¿Revocar permiso de revisión para ${email}?`)) return;
+          try {
+            const res = await fetch(`/api/matches/reviewers/${encodeURIComponent(email)}`, {
+              method: 'DELETE',
+              credentials: 'include'
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              alert(data.error || 'No se pudo revocar');
+              return;
+            }
+            await this.loadReviewers();
+            this.showToast(`Acceso revocado para ${email}`, '🔒');
+          } catch (e) {
+            alert('Error revocando acceso');
+          }
         }
       }
     }

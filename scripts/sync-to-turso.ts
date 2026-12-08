@@ -325,6 +325,187 @@ async function syncProducts(onlyProvider: string | null, force: boolean): Promis
   return done;
 }
 
+async function ensureMatchTablesOn(target: ReturnType<typeof createClient>, label: string, useRetry: boolean) {
+  const stmts = [
+    `CREATE TABLE IF NOT EXISTS match_reviewers (
+      email TEXT PRIMARY KEY,
+      role TEXT NOT NULL DEFAULT 'reviewer',
+      added_by TEXT DEFAULT 'system',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `INSERT OR IGNORE INTO match_reviewers (email, role, added_by) VALUES ('eugenioazurmendi@gmail.com', 'owner', 'system')`,
+    `CREATE TABLE IF NOT EXISTS match_candidates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_key TEXT NOT NULL UNIQUE,
+      tier TEXT NOT NULL,
+      score REAL NOT NULL,
+      brand TEXT DEFAULT '',
+      family TEXT DEFAULT '',
+      presentation TEXT DEFAULT '',
+      canonical_name TEXT NOT NULL,
+      match_reason TEXT DEFAULT '',
+      via_unit_conversion INTEGER DEFAULT 0,
+      price_diff_pct REAL DEFAULT 0.0,
+      evidence_json TEXT DEFAULT '{}',
+      uids_json TEXT NOT NULL,
+      providers_count INTEGER NOT NULL DEFAULT 2,
+      status TEXT NOT NULL DEFAULT 'pending',
+      reviewed_by TEXT,
+      reviewed_at DATETIME,
+      approved_group_key TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_match_candidates_status_tier ON match_candidates(status, tier, score DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_match_candidates_brand ON match_candidates(brand)`,
+    `CREATE TABLE IF NOT EXISTS match_rejections (
+      uid_a TEXT NOT NULL,
+      uid_b TEXT NOT NULL,
+      rejected_by TEXT DEFAULT '',
+      reason TEXT DEFAULT '',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (uid_a, uid_b)
+    )`,
+  ];
+  if (useRetry) {
+    await withRetry(`ensure match schema (${label})`, () => target.batch(stmts, "write"));
+  } else {
+    await target.batch(stmts, "write");
+  }
+}
+
+async function pullRemoteMatchDecisions() {
+  // 1. Traer decisiones manuales / desvinculaciones de product_links hacia paternal.db
+  const remoteLinks = await withRetry("pull remote product_links decisions", () =>
+    remote.execute("SELECT uid, group_key, source, updated_at FROM product_links WHERE source IN ('manual', 'unlinked')")
+  );
+  if (remoteLinks.rows.length > 0) {
+    for (let i = 0; i < remoteLinks.rows.length; i += TABLE_BATCH) {
+      const chunk = remoteLinks.rows.slice(i, i + TABLE_BATCH);
+      const stmts: InStatement[] = chunk.map((r) => ({
+        sql: "INSERT OR REPLACE INTO product_links (uid, group_key, source, updated_at) VALUES (?, ?, ?, ?)",
+        args: [r.uid as any, r.group_key as any, r.source as any, (r.updated_at as any) ?? null],
+      }));
+      await local.batch(stmts, "write");
+    }
+  }
+
+  // 2. Traer rechazos remotos
+  const remoteRej = await withRetry("pull remote match_rejections", () =>
+    remote.execute("SELECT uid_a, uid_b, rejected_by, reason, created_at FROM match_rejections")
+  );
+  if (remoteRej.rows.length > 0) {
+    for (let i = 0; i < remoteRej.rows.length; i += TABLE_BATCH) {
+      const chunk = remoteRej.rows.slice(i, i + TABLE_BATCH);
+      const stmts: InStatement[] = chunk.map((r) => ({
+        sql: "INSERT OR IGNORE INTO match_rejections (uid_a, uid_b, rejected_by, reason, created_at) VALUES (?, ?, ?, ?, ?)",
+        args: [
+          r.uid_a as any,
+          r.uid_b as any,
+          String(r.rejected_by ?? ""),
+          String(r.reason ?? ""),
+          (r.created_at as any) ?? null,
+        ],
+      }));
+      await local.batch(stmts, "write");
+    }
+  }
+
+  // 3. Preservar estado reviewed != pending de match_candidates en local
+  const remoteReviewed = await withRetry("pull remote match_candidates reviewed", () =>
+    remote.execute(
+      "SELECT group_key, status, reviewed_by, reviewed_at, approved_group_key FROM match_candidates WHERE status != 'pending'"
+    )
+  );
+  if (remoteReviewed.rows.length > 0) {
+    for (let i = 0; i < remoteReviewed.rows.length; i += TABLE_BATCH) {
+      const chunk = remoteReviewed.rows.slice(i, i + TABLE_BATCH);
+      const stmts: InStatement[] = chunk.map((r) => ({
+        sql: `UPDATE match_candidates
+              SET status = ?, reviewed_by = ?, reviewed_at = ?, approved_group_key = ?, updated_at = CURRENT_TIMESTAMP
+              WHERE group_key = ?`,
+        args: [
+          String(r.status),
+          r.reviewed_by != null ? String(r.reviewed_by) : null,
+          r.reviewed_at != null ? String(r.reviewed_at) : null,
+          r.approved_group_key != null ? String(r.approved_group_key) : null,
+          String(r.group_key),
+        ],
+      }));
+      await local.batch(stmts, "write");
+    }
+  }
+
+  console.log(
+    `  ↩️  Decisiones remotas aplicadas localmente: links=${remoteLinks.rows.length}, rechazos=${remoteRej.rows.length}, candidatos_revisados=${remoteReviewed.rows.length}`
+  );
+}
+
+async function syncMatchCandidatesSafe() {
+  const total = Number((await local.execute("SELECT COUNT(*) AS n FROM match_candidates")).rows[0].n);
+  let done = 0;
+  let lastLogged = 0;
+  const upsertSql = `
+    INSERT INTO match_candidates (
+      group_key, tier, score, brand, family, presentation, canonical_name,
+      match_reason, via_unit_conversion, price_diff_pct, evidence_json,
+      uids_json, providers_count, status, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', CURRENT_TIMESTAMP)
+    ON CONFLICT(group_key) DO UPDATE SET
+      tier = excluded.tier,
+      score = excluded.score,
+      brand = excluded.brand,
+      family = excluded.family,
+      presentation = excluded.presentation,
+      canonical_name = excluded.canonical_name,
+      match_reason = excluded.match_reason,
+      via_unit_conversion = excluded.via_unit_conversion,
+      price_diff_pct = excluded.price_diff_pct,
+      evidence_json = excluded.evidence_json,
+      uids_json = excluded.uids_json,
+      providers_count = excluded.providers_count,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE match_candidates.status = 'pending'
+  `;
+
+  for (let off = 0; off < total; off += TABLE_BATCH) {
+    const res = await local.execute({
+      sql: `SELECT group_key, tier, score, brand, family, presentation, canonical_name,
+                   match_reason, via_unit_conversion, price_diff_pct, evidence_json,
+                   uids_json, providers_count
+            FROM match_candidates
+            ORDER BY id LIMIT ? OFFSET ?`,
+      args: [TABLE_BATCH, off],
+    });
+    const stmts: InStatement[] = res.rows.map((r) => ({
+      sql: upsertSql,
+      args: [
+        String(r.group_key),
+        String(r.tier),
+        Number(r.score ?? 0),
+        String(r.brand ?? ""),
+        String(r.family ?? ""),
+        String(r.presentation ?? ""),
+        String(r.canonical_name ?? ""),
+        String(r.match_reason ?? ""),
+        Number(r.via_unit_conversion ?? 0),
+        Number(r.price_diff_pct ?? 0),
+        String(r.evidence_json ?? "{}"),
+        String(r.uids_json ?? "[]"),
+        Number(r.providers_count ?? 2),
+      ],
+    }));
+    if (stmts.length) {
+      await withRetry(`match_candidates ${off}-${off + stmts.length}`, () => remote.batch(stmts, "write"));
+    }
+    done += stmts.length;
+    lastLogged = reportProgress("match_candidates", done, total, lastLogged);
+  }
+  if (total === 0) {
+    console.log("  match_candidates: 0/0");
+  }
+}
+
 async function main() {
   const t0 = Date.now();
   try {
@@ -358,7 +539,7 @@ async function main() {
       )
     );
 
-    console.log("🔗 Sincronizando vínculos de productos (product_links)…");
+    console.log("🔗 Sincronizando vínculos de productos (product_links) y matching…");
     await withRetry("create product_links", () =>
       remote.execute(`
         CREATE TABLE IF NOT EXISTS product_links (
@@ -372,7 +553,13 @@ async function main() {
     await withRetry("create idx_product_links_group", () =>
       remote.execute("CREATE INDEX IF NOT EXISTS idx_product_links_group ON product_links(group_key)")
     );
+    await ensureMatchTablesOn(local, "local", false);
+    await ensureMatchTablesOn(remote, "remote", true);
+    await pullRemoteMatchDecisions();
     await copyTable("product_links", "insert-ignore");
+    await copyTable("match_reviewers", "insert-ignore");
+    await copyTable("match_rejections", "insert-ignore");
+    await syncMatchCandidatesSafe();
 
     const [l, r] = await Promise.all([
       local.execute("SELECT COUNT(*) AS n FROM products"),
